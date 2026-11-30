@@ -131,6 +131,7 @@ a2a-sdk==1.1.2
 ### 思考题 1
 在安装完 `requirements.txt` 中的 `a2a-sdk==1.1.2` 后，如果在 Python 代码里写 `import a2a_sdk`，为什么会报错 `ModuleNotFoundError: No module named 'a2a_sdk'`？正确的导入名是什么？
 
+
 <details>
 <summary>点击查看答案解析</summary>
 
@@ -138,14 +139,16 @@ a2a-sdk==1.1.2
 因为 PyPI 上的分发包名称（Distribution Name）和安装到 `site-packages` 下的 Python 模块包名称（Package Name）可以不同。`a2a-sdk` 安装后在 `site-packages` 中生成的顶层文件夹名称叫 **`a2a`**，因此正确的导入方式是 `import a2a`（例如 `from a2a.types import AgentCard`）。
 </details>
 
+
 ### 思考题 2
 请用一句话概括本文件中 `fastmcp`、`langchain-mcp-adapters` 和 `a2a-sdk` 三者在多智能体系统中的分工区别。
 
 <details>
 <summary>点击查看答案解析</summary>
 
-**答案解析**：
-- **`fastmcp`**：负责把业务函数封装成 **MCP 工具服务端（MCP Server）**；
+** 答案解析**
+  
+-  **`fastmcp`**：负责把业务函数封装成 **MCP 工具服务端（MCP Server）**；
 - **`langchain-mcp-adapters`**：负责帮 **LangChain Agent 客户端连接 MCP Server** 并把 MCP 工具转换成 Agent 可用的工具对象；
 - **`a2a-sdk`**：负责将具备特定业务能力的 **Agent 包装成 A2A 服务端/客户端**，实现主 Agent 与多个子 Agent 之间的跨进程/跨网络协同通信。
 </details>

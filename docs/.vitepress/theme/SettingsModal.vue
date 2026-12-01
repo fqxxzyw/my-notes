@@ -33,6 +33,14 @@ function toggleToolbarCollapsed() {
   update({ toolbarCollapsed: !settings.value.toolbarCollapsed })
 }
 
+function toggleReadingProgress() {
+  update({ showReadingProgress: !settings.value.showReadingProgress })
+}
+
+function toggleProgressFraction() {
+  update({ showProgressFraction: !settings.value.showProgressFraction })
+}
+
 function changeFontSize(delta: number) {
   update({ editorFontSize: settings.value.editorFontSize + delta })
 }
@@ -89,6 +97,40 @@ defineExpose({ show })
         </header>
 
         <div class="paper-settings-list">
+          <div class="paper-settings-row">
+            <div class="paper-settings-copy">
+              <strong>显示阅读进度</strong>
+              <small>在章节卡片和笔记本中显示阅读进度</small>
+            </div>
+            <button
+              type="button"
+              class="paper-settings-switch"
+              role="switch"
+              aria-label="显示阅读进度"
+              :aria-checked="settings.showReadingProgress"
+              @click="toggleReadingProgress"
+            >
+              {{ settings.showReadingProgress ? '显示' : '隐藏' }}
+            </button>
+          </div>
+
+          <div class="paper-settings-row">
+            <div class="paper-settings-copy">
+              <strong>显示进度分数</strong>
+              <small>显示已读章节数与总章节数</small>
+            </div>
+            <button
+              type="button"
+              class="paper-settings-switch"
+              role="switch"
+              aria-label="显示进度分数"
+              :aria-checked="settings.showProgressFraction"
+              @click="toggleProgressFraction"
+            >
+              {{ settings.showProgressFraction ? '显示' : '隐藏' }}
+            </button>
+          </div>
+
           <div class="paper-settings-row">
             <div class="paper-settings-copy">
               <strong>书架与翻页音效</strong>

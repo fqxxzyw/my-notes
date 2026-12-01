@@ -252,6 +252,66 @@ test('toggleTyporaInline wraps and unwraps highlight, underline, sub, sup and in
   }
 })
 
+test('Typora inline formatting preserves nested markup, links, code and surrounding text', () => {
+  const md = createMd()
+  const apply = (doc, edit) => { assert.ok(edit); return doc.slice(0, edit.from) + edit.insert + doc.slice(edit.to) }
+  const source = '前 **粗体**、[链接](https://example.com) 与 `代码` 后'
+  for (const kind of ['highlight', 'underline']) {
+    const edit = keymap.toggleTyporaInline(source, 0, source.length, kind)
+    const next = apply(source, edit)
+    const html = md.render(next)
+    assert.match(html, kind === 'highlight' ? /<mark>/ : /<u>/)
+    assert.match(html, /<strong>粗体<\/strong>/)
+    assert.match(html, /href="https:\/\/example.com"/)
+    assert.match(html, /<code>代码<\/code>/)
+    assert.equal(apply(next, keymap.toggleTyporaInline(next, edit.selectionStart, edit.selectionEnd, kind)), source)
+  }
+  const partial = keymap.toggleTyporaInline('==one two==', 2, 5, 'highlight')
+  assert.equal(apply('==one two==', partial), 'one ==two==')
+  assert.equal(keymap.toggleTyporaInline('==a== 和 ==b==', 0, 13, 'highlight'), null)
+  assert.equal(keymap.toggleTyporaInline('[链接](https://example.com)', 1, 12, 'underline'), null)
+  assert.equal(keymap.toggleTyporaInline('前 `code` 后', 0, 5, 'highlight'), null)
+  assert.equal(keymap.toggleTyporaInline('**粗体**', 0, 6, 'sub'), null)
+  assert.equal(keymap.toggleTyporaInline('\\==one==', 3, 6, 'highlight'), null, 'escaped markers are literal text, not a style to remove')
+})
+
+test('Typora inline formatting handles separate paragraphs and table cells as one edit', () => {
+  const apply = (doc, edit) => { assert.ok(edit); return doc.slice(0, edit.from) + edit.insert + doc.slice(edit.to) }
+  const source = '> 引言 📝\n> - 第一项\n> - 第二项\n\n| 列 | 值 |\n| --- | --- |\n| 甲 | 乙 |'
+  const formatted = keymap.toggleTyporaInline(source, 0, source.length, 'highlight')
+  const result = apply(source, formatted)
+  assert.equal(result, '> ==引言 📝==\n> - ==第一项==\n> - ==第二项==\n\n| ==列== | ==值== |\n| --- | --- |\n| ==甲== | ==乙== |')
+  assert.equal(apply(result, keymap.toggleTyporaInline(result, formatted.selectionStart, formatted.selectionEnd, 'highlight')), source)
+  const fenced = '第一段\n\n```js\ncode\n```\n\n结尾'
+  assert.equal(keymap.toggleTyporaInline(fenced, 0, fenced.length, 'underline'), null)
+})
+
+test('cross-block partial highlight and underline removal retains unselected nested content', () => {
+  for (const [kind, open, close] of [['highlight', '==', '=='], ['underline', '<u>', '</u>']]) {
+    const source = `> 前言\n\n- ${open}列表中的 [链接](https://example.com) 和 \`代码\`${close}`
+    const start = source.indexOf('前言'), end = source.indexOf('列表中的') + '列表中的'.length
+    const edit = keymap.toggleTyporaInline(source, start, end, kind)
+    assert.ok(edit)
+    const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to)
+    assert.ok(result.includes(`- 列表中的 ${open}[链接](https://example.com) 和 \`代码\`${close}`), `${kind}: unselected formatting must remain`)
+  }
+})
+
+test('highlight and underline can cross nested style boundaries without changing unselected styles', () => {
+  const source = '# 格式验收\n\n> 写给初学者：这份地图帮你把**"什么代码放在哪里、资源放在哪里、接口在哪里"**一次性理清楚。\n>\n> **粗体中包含 *斜体* 与 `代码`**。\n\n- **列表中的 [链接](https://example.com) 和 `代码`**\n  - 嵌套项 *斜体与 **粗体** 同时存在*'
+  const start = source.indexOf('写给初学者'), end = source.indexOf('列表中的') + '列表中的'.length
+  for (const kind of ['highlight', 'underline']) {
+    const edit = keymap.toggleTyporaInline(source, start, end, kind)
+    assert.ok(edit, `${kind} should handle a selection crossing existing formats`)
+    const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to)
+    assert.ok(result.endsWith(' [链接](https://example.com) 和 `代码`**\n  - 嵌套项 *斜体与 **粗体** 同时存在*'))
+    const html = createMd().render(result)
+    const tag = kind === 'highlight' ? 'mark' : 'u'
+    assert.ok(html.includes(`<strong><${tag}>列表中的</${tag}> <a href="https://example.com">链接</a> 和 <code>代码</code></strong>`))
+    assert.ok(html.includes(`<strong><${tag}>粗体中包含</${tag}> <em><${tag}>斜体</${tag}></em>`))
+  }
+})
+
 test('computeDocumentStats counts CJK, Latin words, lines and reading time accurately', () => {
   const empty = stats.computeDocumentStats('')
   assert.deepEqual(empty, { chars: 0, charsNoSpace: 0, cjkChars: 0, words: 0, lines: 1, readingMinutes: 0 })

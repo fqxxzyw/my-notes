@@ -4,14 +4,17 @@ import type { Chapter } from './notebookStore'
 import { formatBadgeLabel, isMarkdownExt } from './documentFiles'
 import { chapterDisplayInfo, groupChaptersForDirectory } from './notebookChapterOrder'
 import { cleanMarkdownTitle } from './notebookTitle'
+import { effectiveReadingProgress, type ReadingProgress } from './readingProgress'
 
 function displayInfo(chapter: Chapter) {
   const cleaned = isMarkdownExt(chapter.ext) ? (cleanMarkdownTitle(chapter.title) || chapter.title) : chapter.title
   return chapterDisplayInfo(chapter, cleaned)
 }
 
-const props = defineProps<{ chapters: Chapter[]; filtered: Chapter[]; selectedId?: string; disabled?: boolean; searching?: boolean }>()
-const emit = defineEmits<{ open: [chapter: Chapter]; reorder: [ids: string[]]; rename: [chapter: Chapter] }>()
+const props = defineProps<{ chapters: Chapter[]; filtered: Chapter[]; selectedId?: string; disabled?: boolean; searching?: boolean; readingStates?: Record<string, ReadingProgress>; showReadingProgress?: boolean; showProgressFraction?: boolean }>()
+const emit = defineEmits<{ open: [chapter: Chapter]; reorder: [ids: string[]]; rename: [chapter: Chapter]; toggleRead: [chapter: Chapter] }>()
+const readingState = (chapter: Chapter) => props.readingStates?.[chapter.id] ?? { progress: 0, completed: false }
+const readingPercent = (chapter: Chapter) => Math.round(effectiveReadingProgress(readingState(chapter)))
 const drag = ref<{ id: string; ids: string[] } | null>(null)
 const target = ref<{ id: string; after: boolean } | null>(null)
 const collapsedGroups = reactive<Record<string, boolean>>({})
@@ -159,14 +162,16 @@ function dropGap(event: DragEvent) {
             :key="chapter.id"
             class="chapter-order__row chapter-order__row--nested"
             :data-chapter-id="chapter.id"
-            :class="{ 'is-selected': selectedId === chapter.id, 'is-dragging': drag?.id === chapter.id, 'drop-before': target?.id === chapter.id && !target.after, 'drop-after': target?.id === chapter.id && target.after }"
+            :class="{ 'is-selected': selectedId === chapter.id, 'is-read': readingState(chapter).completed, 'is-dragging': drag?.id === chapter.id, 'drop-before': target?.id === chapter.id && !target.after, 'drop-after': target?.id === chapter.id && target.after }"
             @dragover="dragOver($event, chapter.id)"
             @dragleave="dragLeave($event, chapter.id)"
             @drop="drop($event, chapter.id)"
           >
+            <span v-if="showReadingProgress" class="chapter-order__progress" :style="{ width: readingPercent(chapter) + '%' }" aria-hidden="true"></span>
             <button v-if="chapters.length > 1" class="chapter-order__handle" type="button" :disabled="!canReorder"
               :draggable="canReorder" :aria-label="`拖动调整${displayInfo(chapter).primaryTitle}的顺序`" title="拖动调整章节顺序"
               @dragstart="startDrag($event, chapter.id)" @dragend="finishDrag">⠿</button>
+            <button class="chapter-order__read" type="button" :disabled="disabled" :aria-pressed="readingState(chapter).completed" :aria-label="`${readingState(chapter).completed ? '取消已读' : '标记已读'}：${displayInfo(chapter).primaryTitle}`" :title="readingState(chapter).completed ? '取消已读' : '标记已读'" @click.stop="emit('toggleRead', chapter)"><span aria-hidden="true"></span></button>
             <button type="button" class="chapter-order__open" :disabled="disabled" @click="emit('open', chapter)">
               <span class="chapter-order__number">{{ String(itemIdx + 1).padStart(2, '0') }} 话</span>
               <span class="chapter-order__body">
@@ -174,6 +179,7 @@ function dropGap(event: DragEvent) {
                 <span v-if="displayInfo(chapter).summaryTitle" class="chapter-order__summary">{{ displayInfo(chapter).summaryTitle }}</span>
               </span>
               <span v-if="!isMarkdownExt(chapter.ext)" class="paper-ext-pill">{{ formatBadgeLabel(chapter.ext) }}</span>
+              <span v-if="showProgressFraction" class="chapter-order__percent">{{ readingPercent(chapter) }}%</span>
               <span aria-hidden="true">↗</span>
             </button>
             <div v-if="chapters.length > 1" class="chapter-order__controls">
@@ -190,14 +196,16 @@ function dropGap(event: DragEvent) {
         :key="chapter.id"
         class="chapter-order__row"
         :data-chapter-id="chapter.id"
-        :class="{ 'is-selected': selectedId === chapter.id, 'is-dragging': drag?.id === chapter.id, 'drop-before': target?.id === chapter.id && !target.after, 'drop-after': target?.id === chapter.id && target.after }"
+        :class="{ 'is-selected': selectedId === chapter.id, 'is-read': readingState(chapter).completed, 'is-dragging': drag?.id === chapter.id, 'drop-before': target?.id === chapter.id && !target.after, 'drop-after': target?.id === chapter.id && target.after }"
         @dragover="dragOver($event, chapter.id)"
         @dragleave="dragLeave($event, chapter.id)"
         @drop="drop($event, chapter.id)"
       >
+        <span v-if="showReadingProgress" class="chapter-order__progress" :style="{ width: readingPercent(chapter) + '%' }" aria-hidden="true"></span>
         <button v-if="chapters.length > 1" class="chapter-order__handle" type="button" :disabled="!canReorder"
           :draggable="canReorder" :aria-label="`拖动调整${displayInfo(chapter).primaryTitle}的顺序`" title="拖动调整章节顺序"
           @dragstart="startDrag($event, chapter.id)" @dragend="finishDrag">⠿</button>
+        <button class="chapter-order__read" type="button" :disabled="disabled" :aria-pressed="readingState(chapter).completed" :aria-label="`${readingState(chapter).completed ? '取消已读' : '标记已读'}：${displayInfo(chapter).primaryTitle}`" :title="readingState(chapter).completed ? '取消已读' : '标记已读'" @click.stop="emit('toggleRead', chapter)"><span aria-hidden="true"></span></button>
         <button type="button" class="chapter-order__open" :disabled="disabled" @click="emit('open', chapter)">
           <span class="chapter-order__number">{{ String(fullIndex(chapter.id) + 1).padStart(2, '0') }}</span>
           <span class="chapter-order__body">
@@ -205,6 +213,7 @@ function dropGap(event: DragEvent) {
             <span v-if="displayInfo(chapter).summaryTitle" class="chapter-order__summary">{{ displayInfo(chapter).summaryTitle }}</span>
           </span>
           <span v-if="!isMarkdownExt(chapter.ext)" class="paper-ext-pill">{{ formatBadgeLabel(chapter.ext) }}</span>
+          <span v-if="showProgressFraction" class="chapter-order__percent">{{ readingPercent(chapter) }}%</span>
           <span aria-hidden="true">↗</span>
         </button>
         <div v-if="chapters.length > 1" class="chapter-order__controls">
@@ -265,6 +274,15 @@ function dropGap(event: DragEvent) {
 .chapter-group__count { flex: none; font-size: 11px; color: var(--muted, #666); font-weight: 600; }
 .chapter-group__items { padding: 4px 10px 6px; border-top: 1px dashed color-mix(in srgb, var(--line, #111) 35%, transparent); }
 .chapter-order__row { position: relative; display: flex; align-items: stretch; min-width: 0; margin-bottom: 12px; border: 1.5px solid var(--line, #111); border-radius: 9px; background: var(--panel, #fff); color: var(--ink, #111); transition: box-shadow .15s ease, transform .15s ease; }
+.chapter-order__row.is-read { background: color-mix(in srgb, var(--theme-soft, #f3f3f1) 42%, var(--panel, #fff)); }
+.chapter-order__progress { position: absolute; inset: 0 auto 0 0; max-width: 100%; border-radius: 7px; background: color-mix(in srgb, var(--theme-ink, #111) 10%, transparent); pointer-events: none; }
+.chapter-order__row.is-read .chapter-order__progress { opacity: .55; }
+.chapter-order__row > button, .chapter-order__controls { position: relative; }
+.chapter-order__read { flex: 0 0 27px; display: grid; place-items: center; padding: 0; cursor: pointer; }
+.chapter-order__read span { width: 12px; height: 12px; border: 1.5px solid var(--theme-ink, #111); border-radius: 1px; }
+.chapter-order__read[aria-pressed="true"] span { background: var(--theme-ink, #111); }
+.chapter-order__read:focus-visible { outline: 2px solid var(--theme-ink, #111); outline-offset: -3px; }
+.chapter-order__percent { flex: none; font: 600 11px ui-monospace, monospace; color: var(--muted, #666); }
 .chapter-order__row--nested { margin-bottom: 8px; }
 .chapter-order__row--nested:last-child { margin-bottom: 4px; }
 .chapter-order__row:hover, .chapter-order__row:has(:focus-visible) { box-shadow: 3px 3px 0 var(--depth-edge, #111); transform: translate(-1px, -1px); }

@@ -5,7 +5,7 @@ import { readNotebookDescription, writeNotebookDescription } from './notebookDes
 import { readNotebookChapterOrder, writeNotebookChapterOrder } from './notebookChapterOrder'
 import { extractMarkdownTitle } from './notebookTitle'
 import { MAX_ATTACHMENT_BYTES, validateAttachment, validateAttachmentPath, type NoteAttachment } from './attachmentStore'
-import { ALL_SUPPORTED_IMPORT_EXTENSIONS, BINARY_DOCUMENT_EXTENSIONS, MAX_GITHUB_DOCUMENT_BYTES, normalizeFileExt, type StoredDocumentFile } from './documentFiles'
+import { ALL_SUPPORTED_IMPORT_EXTENSIONS, BINARY_DOCUMENT_EXTENSIONS, MAX_GITHUB_DOCUMENT_BYTES, normalizeFileExt, validateDocumentPath, type StoredDocumentFile } from './documentFiles'
 export { normalizeRepository, parseRepository } from './repository'
 export type { CabinetCatalog, CatalogVersion } from './cabinetStore'
 export type Notebook = { id: string; title: string; sha: string; description?: string; indexContent?: string; chapterOrder?: string[] }
@@ -27,6 +27,7 @@ type GitTreeEntry = { path: string; type: string; mode: string; sha: string }
 type GitTree = { tree: GitTreeEntry[]; truncated?: boolean }
 type BatchResult = { books: Notebook[]; chapters: Chapter[]; pages: Page[]; catalog?: CatalogVersion; parent: string; head: string }
 export type BookDeletion = { book: Notebook; chapters: Chapter[] }
+export type MirrorFileChange = { path: string; bytes: Uint8Array | null }
 
 const ROOT = 'notebooks'
 const ID = /^[a-zA-Z0-9_-]+$/
@@ -140,6 +141,28 @@ function splitDocumentFileName(name: string): { id: string; ext: string } | null
   return { id, ext }
 }
 
+/** Mirror operations are restricted to paper-notes data, never application files. */
+function checkMirrorPath(path: string): string {
+  if (typeof path !== 'string' || path.length > 500 || path.includes('\\') || path.includes('//')) throw new NotebookStoreError('invalid', '同步文件路径无效。')
+  if (path === 'docs/cabinets.json') return path
+  try { return validateAttachmentPath(path) } catch { /* try other managed paths */ }
+  try { return validateDocumentPath(path) } catch { /* try notebook/page files */ }
+  const match = /^docs\/(?:notebooks\/([A-Za-z0-9_-]+)|pages)\/([A-Za-z0-9_-]+)\.([A-Za-z0-9]+)$/.exec(path)
+  if (!match || match[2].length > 251 || !ALL_SUPPORTED_IMPORT_EXTENSIONS.has(match[3].toLowerCase()) ||
+      match[3] !== match[3].toLowerCase() || (match[1] && match[2].toLowerCase() === 'index' && (match[2] !== 'index' || match[3] !== 'md'))) {
+    throw new NotebookStoreError('invalid', '同步范围包含非笔记文件，已拒绝。')
+  }
+  return path
+}
+
+function checkMirrorDeletion(path: string, allowBookIndex = false): void {
+  // Assets may be referenced by other notes. A book index may hide unknown
+  // chapters, and deleting the whole catalog affects unrelated assignments.
+  if (path === 'docs/cabinets.json' || /\/assets\//.test(path) || /\/files\//.test(path) || (!allowBookIndex && /^docs\/notebooks\/[A-Za-z0-9_-]+\/index\.md$/.test(path))) {
+    throw new NotebookStoreError('conflict', `不能安全删除共享目录或整本笔记：${path}。`)
+  }
+}
+
 function decodeBinaryBlob(file: GitHubFile): Uint8Array {
   if (file.encoding !== 'base64' || typeof file.content !== 'string') throw new NotebookStoreError('github', '无法读取文档内容。')
   const encoded = file.content.replace(/\s/g, '')
@@ -205,7 +228,9 @@ export function createNotebookStore(repository?: string | null) {
     let response: Response
     if (provider === 'gitlab') {
       const fullPath = path ? `docs/${path}` : 'docs'
-      const url = options.allowMissing || !path.includes('.')
+      // Missing files still use the files API; treating allowMissing as a
+      // directory request makes an existing cabinets.json look like a tree.
+      const url = !path.includes('.')
         ? `${api}/tree?path=${encodeURIComponent(fullPath)}&ref=${encodeURIComponent(activeBranch)}&per_page=100`
         : `${api}/files/${encodeURIComponent(fullPath)}?ref=${encodeURIComponent(activeBranch)}`
       try {
@@ -221,6 +246,7 @@ export function createNotebookStore(repository?: string | null) {
       }
       const data = await response.json() as unknown
       if (Array.isArray(data)) {
+        if (!data.length && options.allowMissing) return null
         return data.map((item: { type?: string; name?: string; path?: string; id?: string }) => ({
           type: item.type === 'tree' ? 'dir' : 'file',
           name: item.name || '',
@@ -333,9 +359,240 @@ export function createNotebookStore(repository?: string | null) {
     return sha
   }
 
-  async function syncBatch(newBooks: Notebook[], chapters: Chapter[], catalogChange?: CatalogVersion, pages: Page[] = [], attachments: NoteAttachment[] = [], documents: StoredDocumentFile[] = []): Promise<BatchResult> {
-    if (!token) throw new NotebookStoreError('auth', '请先输入具有仓库内容写入权限的 GitHub 令牌。')
+  async function readRemoteIdentity(path: string): Promise<{ current: string; lastCommit?: string }> {
+    const fileUrl = provider === 'gitlab'
+      ? `${repoApi}/repository/files/${encodeURIComponent(path)}?ref=${encodeURIComponent(activeBranch)}`
+      : `${repoApi}/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(activeBranch)}`
+    let response: Response
+    try { response = await fetch(fileUrl, { headers: authHeaders(), cache: 'no-store' }) }
+    catch { throw new NotebookStoreError('network', `无法检查 ${providerLabel} 的远端文件，请保留本地数据后重试。`) }
+    if (response.status === 404) return { current: '' }
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) throw new NotebookStoreError('auth', `${providerLabel} 拒绝读取目标文件，请检查令牌权限。`)
+      throw new NotebookStoreError('github', `无法检查 ${providerLabel} 的目标文件（HTTP ${response.status}）。`)
+    }
+    let data: unknown
+    try { data = await response.json() } catch { throw new NotebookStoreError('github', `${providerLabel} 返回了无法识别的文件信息。`) }
+    if ((provider === 'gitee' || provider === 'gitcode') && Array.isArray(data) && data.length === 0) return { current: '' }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new NotebookStoreError('conflict', `远端目标不是普通文件：${path}。`)
+    const file = data as { type?: unknown; sha?: unknown; blob_id?: unknown; last_commit_id?: unknown }
+    if (provider !== 'gitlab' && file.type !== 'file') throw new NotebookStoreError('conflict', `远端目标不是普通文件：${path}。`)
+    const sha = provider === 'gitlab' ? file.blob_id : file.sha
+    if (typeof sha !== 'string' || !/^[a-f0-9]{40}$/i.test(sha)) throw new NotebookStoreError('github', `${providerLabel} 返回的文件版本无效：${path}。`)
+    if (provider !== 'gitlab') return { current: sha.toLowerCase() }
+    if (typeof file.last_commit_id !== 'string' || !/^[a-f0-9]{40}$/i.test(file.last_commit_id)) throw new NotebookStoreError('github', `无法确认 ${providerLabel} 文件的并发版本：${path}。`)
+    return { current: sha.toLowerCase(), lastCommit: file.last_commit_id }
+  }
+
+  /** Inspect only allowlisted note paths for one target repository. */
+  async function readCurrentFiles(paths: readonly string[]): Promise<Record<string, string | null>> {
+    if (!token) throw new NotebookStoreError('auth', '请先连接目标仓库。')
+    if (!Array.isArray(paths)) throw new NotebookStoreError('invalid', '同步路径无效。')
+    const targetPaths = [...paths]
+    const result: Record<string, string | null> = Object.create(null)
+    for (const path of targetPaths) {
+      checkMirrorPath(path)
+      if (Object.hasOwn(result, path)) throw new NotebookStoreError('invalid', '同步列表包含重复路径。')
+      result[path] = null
+    }
+    // Resolve main/master before probing non-GitHub providers.
+    if (provider !== 'github' && targetPaths.length) await readBranchHead()
+    for (const path of targetPaths) result[path] = (await readRemoteIdentity(path)).current || null
+    return result
+  }
+
+  /** Read exact bytes for a previously existing, allowlisted note file. */
+  async function readMirrorFileBytes(path: string): Promise<Uint8Array> {
+    checkMirrorPath(path)
+    if (!token) throw new NotebookStoreError('auth', '请先连接主仓库。')
+    const data = await file(path.slice('docs/'.length))
+    const source = data.encoding === 'base64' && typeof data.content === 'string'
+      ? data : await gitRequest(`blobs/${encodeURIComponent(data.sha)}`) as GitHubFile
+    const bytes = decodeBinaryBlob(source)
+    if (await blobBytesSha(bytes) !== data.sha) throw new NotebookStoreError('conflict', '读取同步快照时文件版本不一致，请重试。')
+    return bytes
+  }
+
+  /** Commit exact bytes to one target only if every expected version matches. */
+  async function commitMirrorFiles(input: readonly MirrorFileChange[], expected: Record<string, string>): Promise<{ parent: string; head: string; files: Record<string, string> }> {
+    if (!token) throw new NotebookStoreError('auth', '请先连接目标仓库。')
+    if (!Array.isArray(input) || !input.length || !expected || typeof expected !== 'object') throw new NotebookStoreError('invalid', '同步列表无效。')
+    const seen = new Set<string>()
+    const changes: Array<{ path: string; bytes: Uint8Array | null; baseline: string; desired: string }> = []
+    const files: Record<string, string> = Object.create(null)
+    for (const change of input) {
+      if (!change || typeof change !== 'object') throw new NotebookStoreError('invalid', '同步文件无效。')
+      const path = checkMirrorPath(change.path)
+      if (seen.has(path) || !Object.hasOwn(expected, path)) throw new NotebookStoreError('invalid', '同步版本缺失或路径重复。')
+      seen.add(path)
+      const baseline = expected[path]
+      if (typeof baseline !== 'string' || (baseline !== '' && !/^[a-f0-9]{40}$/.test(baseline))) throw new NotebookStoreError('invalid', '目标文件版本无效。')
+      const bytes = change.bytes
+      if (bytes === null) checkMirrorDeletion(path, provider === 'github')
+      else {
+        if (!(bytes instanceof Uint8Array) || bytes.byteLength > MAX_GITHUB_DOCUMENT_BYTES) throw new NotebookStoreError('invalid', '同步文件内容无效或超过 25 MiB。')
+        if (/\/assets\//.test(path)) {
+          try { validateAttachment({ path, bytes }) } catch (error) { throw new NotebookStoreError('invalid', error instanceof Error ? error.message : '图片附件无效。') }
+        }
+        if (path === 'docs/cabinets.json') {
+          try { checkedCatalog(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) }
+          catch { throw new NotebookStoreError('invalid', '书柜目录格式无效，未进行同步。') }
+        }
+      }
+      // Snapshot the caller's mutable buffer before any asynchronous network work.
+      const snapshot = bytes === null ? null : bytes.slice()
+      changes.push({ path, bytes: snapshot, baseline, desired: '' })
+    }
+    for (const change of changes) {
+      change.desired = change.bytes === null ? '' : await blobBytesSha(change.bytes)
+      files[change.path] = change.desired
+    }
+
+    if (provider === 'github') {
+      const parent = await readBranchHead()
+      const commit = await gitRequest(`commits/${encodeURIComponent(parent)}`) as { tree?: { sha?: string } }
+      const baseTree = commit?.tree?.sha
+      if (!baseTree || !/^[a-f0-9]{40}$/.test(baseTree)) throw new NotebookStoreError('github', '无法读取目标仓库文件树。')
+      const cache = new Map<string, Promise<GitTree>>()
+      async function tree(sha: string): Promise<GitTree> {
+        if (!cache.has(sha)) cache.set(sha, (async () => {
+          const result = await gitRequest(`trees/${encodeURIComponent(sha)}`) as GitTree
+          if (!Array.isArray(result?.tree) || result.truncated) throw new NotebookStoreError('github', '无法完整读取目标仓库文件树。')
+          return result
+        })())
+        return cache.get(sha)!
+      }
+      async function find(path: string): Promise<GitTreeEntry | null> {
+        const parts = path.split('/'); let current = baseTree!
+        for (let i = 0; i < parts.length; i++) {
+          const entry = (await tree(current)).tree.find(item => item.path === parts[i])
+          if (!entry) return null
+          if (i === parts.length - 1) return entry
+          if (entry.type !== 'tree' || !entry.sha) throw new NotebookStoreError('conflict', `目标路径不是目录：${path}。`)
+          current = entry.sha
+        }
+        return null
+      }
+      // An index removal means deleting the book as a unit. Compare the full
+      // directory against this exact batch at the same parent tree; a new or
+      // unknown chapter must block the deletion instead of being orphaned.
+      const removals = new Map(changes.filter(change => change.bytes === null).map(change => [change.path, change]))
+      for (const change of changes) {
+        const match = /^docs\/notebooks\/([A-Za-z0-9_-]+)\/index\.md$/.exec(change.path)
+        if (!match || change.bytes !== null) continue
+        const directory = `docs/notebooks/${match[1]}`
+        const dir = await find(directory)
+        if (!dir) continue // idempotent retry when the whole directory is gone
+        if (dir.type !== 'tree' || !dir.sha) throw new NotebookStoreError('conflict', `远端笔记本目录无效：${match[1]}。`)
+        for (const entry of (await tree(dir.sha)).tree) {
+          const fullPath = `${directory}/${entry.path}`
+          if (entry.path === 'assets' || entry.path === 'files') {
+            if (entry.type !== 'tree' || !entry.sha) throw new NotebookStoreError('conflict', `远端共享附件目录无效：${match[1]}。`)
+            for (const asset of (await tree(entry.sha)).tree) {
+              try {
+                if (entry.path === 'assets') validateAttachmentPath(`${fullPath}/${asset.path}`)
+                else validateDocumentPath(`${fullPath}/${asset.path}`)
+              } catch { throw new NotebookStoreError('conflict', `远端附件目录含未识别内容：${match[1]}。`) }
+              if (asset.type !== 'blob' || !['100644', '100755'].includes(asset.mode)) throw new NotebookStoreError('conflict', `远端附件目录含非普通文件：${match[1]}。`)
+            }
+            continue // Never delete a shared attachment.
+          }
+          const selected = removals.get(fullPath)
+          if (!selected || entry.type !== 'blob' || !['100644', '100755'].includes(entry.mode) || entry.sha !== selected.baseline) {
+            throw new NotebookStoreError('conflict', `远端笔记本内容已变化或含有未选择的文件：${match[1]}。`)
+          }
+        }
+      }
+      const pending: Array<{ change: typeof changes[number]; mode: string }> = []
+      for (const change of changes) {
+        const entry = await find(change.path)
+        if (entry && (entry.type !== 'blob' || !['100644', '100755'].includes(entry.mode) || !/^[a-f0-9]{40}$/.test(entry.sha))) throw new NotebookStoreError('conflict', `远端目标不是普通文件：${change.path}。`)
+        const current = entry?.sha || ''
+        if (current === change.desired) continue
+        if (current && /\/(?:assets|files)\//.test(change.path)) throw new NotebookStoreError('conflict', `共享附件已存在不同内容：${change.path}。`)
+        if (current !== change.baseline) throw new NotebookStoreError('conflict', `远端文件已发生变化：${change.path}。`)
+        pending.push({ change, mode: entry?.mode || '100644' })
+      }
+      if (!pending.length) return { parent, head: parent, files }
+      const entries: Array<{ path: string; mode: string; type: 'blob'; sha: string | null }> = []
+      for (const { change, mode } of pending) {
+        if (change.bytes === null) { entries.push({ path: change.path, mode, type: 'blob', sha: null }); continue }
+        const blob = await gitRequest('blobs', 'POST', { content: encodeBytes(change.bytes), encoding: 'base64' }) as { sha?: string }
+        if (blob.sha !== change.desired) throw new NotebookStoreError('github', `目标仓库返回的文件校验值不匹配：${change.path}。`)
+        entries.push({ path: change.path, mode, type: 'blob', sha: blob.sha })
+      }
+      const createdTree = await gitRequest('trees', 'POST', { base_tree: baseTree, tree: entries }) as { sha?: string }
+      if (!createdTree.sha || !/^[a-f0-9]{40}$/.test(createdTree.sha)) throw new NotebookStoreError('github', '无法创建目标仓库文件树。')
+      const createdCommit = await gitRequest('commits', 'POST', { message: 'Sync paper notes', tree: createdTree.sha, parents: [parent] }) as { sha?: string }
+      if (!createdCommit.sha || !/^[a-f0-9]{40}$/.test(createdCommit.sha)) throw new NotebookStoreError('github', '无法创建目标仓库提交。')
+      await gitRequest(`refs/heads/${encodeURIComponent(activeBranch)}`, 'PATCH', { sha: createdCommit.sha, force: false })
+      return { parent, head: createdCommit.sha, files }
+    }
+
+    const parent = await readBranchHead()
+    let head = parent
+    const pending: Array<{ change: typeof changes[number]; current: string; lastCommit?: string }> = []
+    for (const change of changes) {
+      const { current, lastCommit } = await readRemoteIdentity(change.path)
+      if (current === change.desired) continue
+      if (current && /\/(?:assets|files)\//.test(change.path)) throw new NotebookStoreError('conflict', `共享附件已存在不同内容：${change.path}。`)
+      if (current !== change.baseline) throw new NotebookStoreError('conflict', `远端文件已发生变化：${change.path}。`)
+      pending.push({ change, current, ...(lastCommit ? { lastCommit } : {}) })
+    }
+    if (provider === 'gitlab' && pending.length) {
+      const actions = pending.map(({ change, current, lastCommit }) => ({
+        action: change.bytes === null ? 'delete' : current ? 'update' : 'create', file_path: change.path,
+        ...(change.bytes === null ? {} : { content: encodeBytes(change.bytes), encoding: 'base64' }),
+        ...(current ? { last_commit_id: lastCommit } : {})
+      }))
+      let response: Response
+      try { response = await fetch(`${repoApi}/repository/commits`, { method: 'POST', headers: authHeaders(true), body: JSON.stringify({ branch: activeBranch, commit_message: 'Sync paper notes', actions }), cache: 'no-store' }) }
+      catch { throw new NotebookStoreError('network', '目标仓库提交结果未知，请保留待同步数据并重试。') }
+      if (!response.ok) {
+        if ([400, 409, 422].includes(response.status)) throw new NotebookStoreError('conflict', '目标仓库内容已变化，请重新检查。')
+        if ([401, 403].includes(response.status)) throw new NotebookStoreError('auth', `${providerLabel} 拒绝写入。`)
+        throw new NotebookStoreError('github', `${providerLabel} 提交失败（HTTP ${response.status}）。`)
+      }
+      const result = await response.json() as { id?: string }
+      head = result.id || await readBranchHead()
+    } else if (provider !== 'gitlab') {
+      for (const { change, current } of pending) {
+        const url = `${repoApi}/contents/${change.path.split('/').map(encodeURIComponent).join('/')}`
+        const body = { message: `Sync ${change.path}`, branch: activeBranch, ...(current ? { sha: current } : {}), ...(change.bytes === null ? {} : { content: encodeBytes(change.bytes) }) }
+        let response: Response
+        try {
+          const requestUrl = change.bytes === null ? `${url}?sha=${encodeURIComponent(current)}&message=${encodeURIComponent(`Sync ${change.path}`)}&branch=${encodeURIComponent(activeBranch)}` : url
+          response = await fetch(requestUrl, { method: change.bytes === null ? 'DELETE' : current ? 'PUT' : 'POST', headers: authHeaders(true), ...(change.bytes === null ? {} : { body: JSON.stringify(body) }), cache: 'no-store' })
+        } catch { throw new NotebookStoreError('network', '部分文件可能已提交，请保留待同步数据并重试。') }
+        if (!response.ok) {
+          if ([409, 422].includes(response.status)) throw new NotebookStoreError('conflict', `远端文件已发生变化：${change.path}；部分文件可能已提交。`)
+          if ([401, 403].includes(response.status)) throw new NotebookStoreError('auth', `${providerLabel} 拒绝写入；部分文件可能已提交。`)
+          throw new NotebookStoreError('github', `${providerLabel} 提交失败（HTTP ${response.status}）；部分文件可能已提交。`)
+        }
+      }
+      if (pending.length) head = await readBranchHead()
+    }
+    // Per-file provider APIs are not atomic. Confirm every path, including an
+    // idempotently skipped one, before acknowledging the outbox. This catches
+    // another client changing a path while a different file was being sent.
+    for (const change of changes) {
+      const actual = await readRemoteIdentity(change.path)
+      if (actual.current !== change.desired) throw new NotebookStoreError('conflict', `远端文件在同步期间发生变化：${change.path}。部分文件可能已提交，请保留待同步记录。`)
+    }
+    return { parent, head, files }
+  }
+
+  async function prepareBatchChanges(newBooks: Notebook[], chapters: Chapter[], catalogChange?: CatalogVersion, pages: Page[] = [], attachments: NoteAttachment[] = [], documents: StoredDocumentFile[] = []) {
     if (!newBooks.length && !chapters.length && !pages.length && !catalogChange) throw new NotebookStoreError('invalid', '请至少选择一本新笔记本、一篇章节、书页或书柜目录。')
+
+    // Snapshot all mutable inputs before hashing yields to the event loop, so
+    // later edits cannot change the exact transaction currently being prepared.
+    newBooks = newBooks.map(book => ({ ...book, ...(book.chapterOrder ? { chapterOrder: [...book.chapterOrder] } : {}) }))
+    chapters = chapters.map(chapter => ({ ...chapter, ...(chapter.binaryBytes ? { binaryBytes: chapter.binaryBytes.slice() } : {}) }))
+    pages = pages.map(page => ({ ...page, ...(page.binaryBytes ? { binaryBytes: page.binaryBytes.slice() } : {}) }))
+    attachments = attachments.map(attachment => ({ ...attachment, bytes: attachment.bytes instanceof Uint8Array ? attachment.bytes.slice() : attachment.bytes }))
+    documents = documents.map(document => ({ ...document, bytes: document.bytes instanceof Uint8Array ? document.bytes.slice() : document.bytes }))
+    if (catalogChange) catalogChange = { sha: catalogChange.sha, catalog: checkedCatalog(catalogText(catalogChange.catalog)) }
 
     const docsByPath = new Map(documents.map(doc => [doc.path, doc.bytes]))
     const paths = new Set<string>()
@@ -374,7 +631,7 @@ export function createNotebookStore(repository?: string | null) {
       paths.add(path)
       if (BINARY_DOCUMENT_EXTENSIONS.has(ext)) {
         const bytes = chapter.filePath ? docsByPath.get(chapter.filePath) : undefined
-        if (!bytes || !bytes.length) throw new NotebookStoreError('invalid', `缺少文档文件数据，无法同步：${chapter.title}`)
+        if (!(bytes instanceof Uint8Array) || !bytes.length) throw new NotebookStoreError('invalid', `缺少文档文件数据，无法同步：${chapter.title}`)
         if (bytes.length > MAX_GITHUB_DOCUMENT_BYTES) throw new NotebookStoreError('invalid', `文档超过 GitHub 单文件同步限制（25 MiB）：${chapter.title}`)
         changes.push({ path, bytes, baseline: chapter.sha, desired: await blobBytesSha(bytes) })
       } else {
@@ -390,7 +647,7 @@ export function createNotebookStore(repository?: string | null) {
       paths.add(path)
       if (BINARY_DOCUMENT_EXTENSIONS.has(ext)) {
         const bytes = page.filePath ? docsByPath.get(page.filePath) : undefined
-        if (!bytes || !bytes.length) throw new NotebookStoreError('invalid', `缺少文档文件数据，无法同步：${page.title}`)
+        if (!(bytes instanceof Uint8Array) || !bytes.length) throw new NotebookStoreError('invalid', `缺少文档文件数据，无法同步：${page.title}`)
         if (bytes.length > MAX_GITHUB_DOCUMENT_BYTES) throw new NotebookStoreError('invalid', `文档超过 GitHub 单文件同步限制（25 MiB）：${page.title}`)
         changes.push({ path, bytes, baseline: page.sha, desired: await blobBytesSha(bytes) })
       } else {
@@ -408,21 +665,47 @@ export function createNotebookStore(repository?: string | null) {
       changes.push({ path: attachment.path, bytes: attachment.bytes, baseline: '', desired: await blobBytesSha(attachment.bytes) })
     }
 
+    return { changes, catalog }
+  }
+
+  /** Build the exact note bytes syncBatch would submit, without network writes. */
+  async function prepareMirrorBatch(newBooks: Notebook[], chapters: Chapter[], catalogChange?: CatalogVersion, pages: Page[] = [], attachments: NoteAttachment[] = [], documents: StoredDocumentFile[] = []): Promise<MirrorFileChange[]> {
+    const { changes } = await prepareBatchChanges(newBooks, chapters, catalogChange, pages, attachments, documents)
+    const encoder = new TextEncoder()
+    return changes.map(change => ({ path: change.path, bytes: change.bytes ? change.bytes.slice() : encoder.encode(change.content || '') }))
+  }
+
+  async function syncBatch(newBooks: Notebook[], chapters: Chapter[], catalogChange?: CatalogVersion, pages: Page[] = [], attachments: NoteAttachment[] = [], documents: StoredDocumentFile[] = []): Promise<BatchResult> {
+    if (!token) throw new NotebookStoreError('auth', '请先输入具有仓库内容写入权限的 GitHub 令牌。')
+    const { changes, catalog } = await prepareBatchChanges(newBooks, chapters, catalogChange, pages, attachments, documents)
+
     // Non-GitHub providers (Gitee, GitLab, GitCode) commit via their native Contents / Commits APIs.
     if (provider !== 'github') {
       const parent = await readBranchHead()
       let head = parent
+      // Inspect every destination before writing anything. Each repository has
+      // its own baseline: an absent baseline must never authorize replacing a
+      // different existing file. A matching desired blob is an idempotent
+      // retry after an earlier request succeeded but its response was lost.
+      const pending: Array<{ change: typeof changes[number]; current: string; lastCommit?: string }> = []
+      for (const change of changes) {
+        const { current, lastCommit } = await readRemoteIdentity(change.path)
+        if (current === change.desired) continue
+        if (current !== change.baseline.toLowerCase()) throw new NotebookStoreError('conflict', `远端文件已发生变化：${change.path}。请保留本机内容并检查该仓库。`)
+        pending.push({ change, current, ...(lastCommit ? { lastCommit } : {}) })
+      }
       if (provider === 'gitlab') {
-        const actions = changes.map(change => {
+        const actions = pending.map(({ change, current, lastCommit }) => {
           const base64 = change.bytes ? encodeBytes(change.bytes) : encodeBytes(new TextEncoder().encode(change.content || ''))
           return {
-            action: change.baseline ? 'update' : 'create',
+            action: current ? 'update' : 'create',
             file_path: change.path,
             content: base64,
-            encoding: 'base64'
+            encoding: 'base64',
+            ...(current ? { last_commit_id: lastCommit } : {})
           }
         })
-        const res = await fetch(`${repoApi}/repository/commits`, {
+        const res = actions.length ? await fetch(`${repoApi}/repository/commits`, {
           method: 'POST',
           headers: authHeaders(true),
           body: JSON.stringify({
@@ -431,27 +714,23 @@ export function createNotebookStore(repository?: string | null) {
             actions
           }),
           cache: 'no-store'
-        })
-        if (!res.ok) {
+        }) : null
+        if (res && !res.ok) {
           if (res.status === 401 || res.status === 403) throw new NotebookStoreError('auth', `${providerLabel} 拒绝写入，请检查令牌权限。`)
+          if (res.status === 400 || res.status === 409 || res.status === 422) throw new NotebookStoreError('conflict', `${providerLabel} 目标文件可能已变化，请保留草稿并重新检查后重试。`)
           throw new NotebookStoreError('github', `${providerLabel} 提交失败（HTTP ${res.status}）。`)
         }
-        const commitData = await res.json() as { id?: string }
-        head = commitData.id || (await readBranchHead())
+        if (res) {
+          const commitData = await res.json() as { id?: string }
+          head = commitData.id || (await readBranchHead())
+        }
       } else {
         // Gitee / GitCode REST API v5: create (POST) or update (PUT with sha) per file.
-        for (const change of changes) {
+        for (const { change, current } of pending) {
           const relPath = change.path.split('/').map(encodeURIComponent).join('/')
           const contentUrl = `${repoApi}/contents/${relPath}`
           const base64 = change.bytes ? encodeBytes(change.bytes) : encodeBytes(new TextEncoder().encode(change.content || ''))
-          let existingSha = change.baseline
-          if (!existingSha) {
-            const probe = await fetch(`${contentUrl}?ref=${encodeURIComponent(activeBranch)}`, { headers: authHeaders(), cache: 'no-store' })
-            if (probe.ok) {
-              const info = await probe.json() as { sha?: string }
-              if (info && !Array.isArray(info) && info.sha) existingSha = info.sha
-            }
-          }
+          const existingSha = current
           const method = existingSha ? 'PUT' : 'POST'
           const bodyPayload: Record<string, string> = {
             content: base64,
@@ -467,7 +746,7 @@ export function createNotebookStore(repository?: string | null) {
           })
           if (!res.ok) {
             if (res.status === 401 || res.status === 403) throw new NotebookStoreError('auth', `${providerLabel} 拒绝写入，请检查令牌权限。`)
-            if (res.status === 409) throw new NotebookStoreError('conflict', `远程文件已发生变化：${change.path}。`)
+            if (res.status === 409 || res.status === 422) throw new NotebookStoreError('conflict', `远程文件已发生变化：${change.path}。此前部分文件可能已提交；请保留草稿并重试。`)
             throw new NotebookStoreError('github', `${providerLabel} 提交失败（HTTP ${res.status}）。`)
           }
           const resultData = await res.json() as { commit?: { sha?: string } }
@@ -636,11 +915,23 @@ export function createNotebookStore(repository?: string | null) {
     for (const page of pages) addExpected(`docs/pages/${checkPageId(page.id)}.${itemExt(page)}`, page.sha)
 
     if (provider !== 'github') {
+      // A per-file API cannot safely prove that a whole directory has not
+      // gained another chapter between enumeration and deletion. Refuse the
+      // whole-book operation rather than orphaning unseen remote content.
+      if (books.length) throw new NotebookStoreError('conflict', `${providerLabel} 暂不支持安全删除整本笔记本；请先检查远端并逐篇删除，数据未被修改。`)
       const parent = await readBranchHead()
       let head = parent
+      const pending: Array<{ path: string; sha: string; lastCommit?: string }> = []
+      for (const [path, sha] of expected) {
+        const { current, lastCommit } = await readRemoteIdentity(path)
+        // A previous delete may have succeeded before its response was lost.
+        if (!current) continue
+        if (current !== sha.toLowerCase()) throw new NotebookStoreError('conflict', `远端文件已发生变化：${path}。请保留本地数据并检查该仓库。`)
+        pending.push({ path, sha: current, ...(lastCommit ? { lastCommit } : {}) })
+      }
       if (provider === 'gitlab') {
-        const actions = [...expected.keys()].map(file_path => ({ action: 'delete', file_path }))
-        const res = await fetch(`${repoApi}/repository/commits`, {
+        const actions = pending.map(({ path, lastCommit }) => ({ action: 'delete', file_path: path, last_commit_id: lastCommit }))
+        const res = actions.length ? await fetch(`${repoApi}/repository/commits`, {
           method: 'POST',
           headers: authHeaders(true),
           body: JSON.stringify({
@@ -649,21 +940,31 @@ export function createNotebookStore(repository?: string | null) {
             actions
           }),
           cache: 'no-store'
-        })
-        if (!res.ok) throw new NotebookStoreError('github', `${providerLabel} 删除失败（HTTP ${res.status}）。`)
-        const data = await res.json() as { id?: string }
-        head = data.id || (await readBranchHead())
+        }) : null
+        if (res && !res.ok) {
+          if (res.status === 401 || res.status === 403) throw new NotebookStoreError('auth', `${providerLabel} 拒绝删除，请检查令牌权限。`)
+          if (res.status === 400 || res.status === 409 || res.status === 422) throw new NotebookStoreError('conflict', `${providerLabel} 文件可能已变化，请保留本地数据并重新检查。`)
+          throw new NotebookStoreError('github', `${providerLabel} 删除失败（HTTP ${res.status}）。`)
+        }
+        if (res) {
+          const data = await res.json() as { id?: string }
+          head = data.id || (await readBranchHead())
+        }
       } else {
-        for (const [path, sha] of expected) {
+        for (const { path, sha } of pending) {
           const relPath = path.split('/').map(encodeURIComponent).join('/')
           const res = await fetch(`${repoApi}/contents/${relPath}?sha=${encodeURIComponent(sha)}&message=${encodeURIComponent(`Delete ${path}`)}&branch=${encodeURIComponent(activeBranch)}`, {
             method: 'DELETE',
             headers: authHeaders(true),
             cache: 'no-store'
           })
-          if (!res.ok) throw new NotebookStoreError('github', `${providerLabel} 删除失败（HTTP ${res.status}）。`)
+          if (!res.ok) {
+            if (res.status === 401 || res.status === 403) throw new NotebookStoreError('auth', `${providerLabel} 拒绝删除，请检查令牌权限。`)
+            if (res.status === 409 || res.status === 422) throw new NotebookStoreError('conflict', `远端文件已发生变化：${path}。此前部分文件可能已删除；请保留本地数据并重试。`)
+            throw new NotebookStoreError('github', `${providerLabel} 删除失败（HTTP ${res.status}）。此前部分文件可能已删除；请保留本地数据并重试。`)
+          }
         }
-        head = await readBranchHead()
+        if (pending.length) head = await readBranchHead()
       }
       return { parent, head }
     }
@@ -857,6 +1158,10 @@ export function createNotebookStore(repository?: string | null) {
     async readHead(): Promise<string> {
       return readBranchHead()
     },
+    readCurrentFiles,
+    readMirrorFileBytes,
+    commitMirrorFiles,
+    prepareMirrorBatch,
     syncBatch,
     readAttachment,
     deleteBatch,

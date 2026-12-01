@@ -249,6 +249,7 @@ function apply(action: Action) {
 
   if (action === 'highlight' || action === 'underline' || action === 'sub' || action === 'sup' || action === 'inline-math') {
     const edit = toggleTyporaInline(source, start, end, action)
+    if (!edit) { formatError.value = '选区包含无法安全调整的格式，请缩小选区或切换源代码编辑。'; return }
     field.replace(edit.from, edit.to, edit.insert, edit.selectionStart, edit.selectionEnd, true)
     return
   }
@@ -256,6 +257,7 @@ function apply(action: Action) {
   if (action === 'math') {
     if (mathKind.value === 'inline') {
       const edit = toggleTyporaInline(source, start, end, 'inline-math')
+      if (!edit) { formatError.value = '选区包含无法安全调整的格式，请缩小选区或切换源代码编辑。'; return }
       field.replace(edit.from, edit.to, edit.insert, edit.selectionStart, edit.selectionEnd, true)
       return
     }
@@ -415,6 +417,9 @@ function handleReplaceAll(nextText: string) {
 }
 
 function focusHeading(offset: number) { editor.value?.focusHeading(offset) }
+function captureReadingAnchor() { return editor.value?.captureReadingAnchor() ?? null }
+function restoreReadingAnchor(anchor: { offset: number; viewportTop: number }) { editor.value?.restoreReadingAnchor(anchor) }
+function visibleReadingEnd() { return editor.value?.visibleReadingEnd() ?? null }
 function applyOutlineChange(before: string, after: string, focus: number): string {
   const field = editor.value
   if (!field?.canReorganize() || props.readonly) return '当前编辑器暂不支持调整标题，请稍后重试。'
@@ -427,7 +432,7 @@ function applyOutlineChange(before: string, after: string, focus: number): strin
   field.replace(start, before.length - suffix, after.slice(start, after.length - suffix), focus, focus, true)
   return ''
 }
-defineExpose({ focusHeading, applyOutlineChange, openFind })
+defineExpose({ focusHeading, applyOutlineChange, openFind, captureReadingAnchor, restoreReadingAnchor, visibleReadingEnd })
 </script>
 
 <template>

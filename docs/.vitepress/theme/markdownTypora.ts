@@ -37,6 +37,7 @@ import kotlin from 'highlight.js/lib/languages/kotlin'
 import swift from 'highlight.js/lib/languages/swift'
 import lua from 'highlight.js/lib/languages/lua'
 import { headingSlug } from './markdownLinks'
+import { matchCjkQuotedEmphasis } from './cjkQuotedEmphasis.js'
 
 const registeredLangs: Array<[string, any]> = [
   ['javascript', javascript], ['js', javascript], ['jsx', javascript],
@@ -220,6 +221,26 @@ function enableMath(md: MarkdownIt) {
 }
 
 function enableTyporaInline(md: MarkdownIt) {
+  // Match the live editor's narrow CJK punctuation compatibility without
+  // changing the stored Markdown or treating arbitrary punctuation as HTML.
+  md.inline.ruler.before('emphasis', 'paper_cjk_quoted_emphasis', (state, silent) => {
+    const match = matchCjkQuotedEmphasis(state.src, state.pos, state.posMax)
+    if (!match) return false
+    if (!silent) {
+      const type = match.size === 2 ? 'strong' : 'em'
+      const open = state.push(`${type}_open`, type, 1)
+      open.markup = state.src.slice(match.from, match.contentFrom)
+      const oldMax = state.posMax
+      state.pos = match.contentFrom
+      state.posMax = match.contentTo
+      state.md.inline.tokenize(state)
+      state.posMax = oldMax
+      const close = state.push(`${type}_close`, type, -1)
+      close.markup = open.markup
+    }
+    state.pos = match.to
+    return true
+  })
   // ==highlight==
   md.inline.ruler.before('emphasis', 'paper_mark', (state, silent) => {
     const start = state.pos
@@ -296,7 +317,7 @@ function enableTyporaInline(md: MarkdownIt) {
   })
 
   // Strictly allowlisted safe Typora inline HTML tags (zero attributes allowed!)
-  const SAFE_INLINE_TAG = /^<(?:(\/?)(u|kbd|sub|sup|mark|center|summary)|br\s*\/?)>/i
+  const SAFE_INLINE_TAG = /^<(?:(\/?)(u|kbd|sub|sup|mark|center)|br\s*\/?)>/i
   md.inline.ruler.before('html_inline', 'paper_safe_inline_tag', (state, silent) => {
     const match = SAFE_INLINE_TAG.exec(state.src.slice(state.pos, state.posMax))
     if (!match) return false
@@ -310,35 +331,68 @@ function enableTyporaInline(md: MarkdownIt) {
     return true
   })
 
-  // Safe block <details> / </details> / <summary>...</summary>
-  const SAFE_DETAILS_OPEN = /^<details(\s+open)?\s*>$/i
+  // Parse the complete allowlisted container as one block. Rendering each
+  // HTML tag separately makes the editor replace only the opening tag: the
+  // browser then closes the empty <details> before the Markdown body.
+  const SAFE_DETAILS_OPEN = /^<details(\s+open(?:=(?:"(?:open)?"|'(?:open)?'|open))?)?\s*>(?:\s*<summary\s*>(.*?)<\/summary\s*>)?\s*$/i
   const SAFE_DETAILS_CLOSE = /^<\/details\s*>$/i
-  const SAFE_SUMMARY_LINE = /^<summary\s*>([^<>]*)<\/summary\s*>$/i
-  md.block.ruler.before('html_block', 'paper_safe_details', (state, startLine, _endLine, silent) => {
-    const pos = state.bMarks[startLine] + state.tShift[startLine]
-    const max = state.eMarks[startLine]
-    const trimmed = state.src.slice(pos, max).trim()
-    let html = ''
-    const openMatch = SAFE_DETAILS_OPEN.exec(trimmed)
-    if (openMatch) html = openMatch[1] ? '<details class="paper-details" open>' : '<details class="paper-details">'
-    else if (SAFE_DETAILS_CLOSE.test(trimmed)) html = '</details>'
-    else {
-      const sumMatch = SAFE_SUMMARY_LINE.exec(trimmed)
-      if (sumMatch) html = `<summary>${escapeHtml(sumMatch[1])}</summary>`
+  const SAFE_SUMMARY_LINE = /^<summary\s*>(.*?)<\/summary\s*>$/i
+  md.block.ruler.before('html_block', 'paper_safe_details', (state, startLine, endLine, silent) => {
+    const lineText = (line: number) => state.src.slice(state.bMarks[line] + state.tShift[line], state.eMarks[line]).trim()
+    const openMatch = SAFE_DETAILS_OPEN.exec(lineText(startLine))
+    if (!openMatch || state.sCount[startLine] - state.blkIndent >= 4) return false
+    let depth = 1, closeLine = -1, fenceChar = '', fenceLength = 0
+    for (let line = startLine + 1; line < endLine; line++) {
+      const text = lineText(line)
+      // A literal closing tag inside a fenced code example is not a close.
+      const fence = /^(`{3,}|~{3,})(.*)$/.exec(text)
+      if (fence) {
+        const marker = fence[1]
+        if (!fenceChar) { fenceChar = marker[0]; fenceLength = marker.length }
+        else if (marker[0] === fenceChar && marker.length >= fenceLength && !fence[2].trim()) { fenceChar = ''; fenceLength = 0 }
+        continue
+      }
+      if (fenceChar || state.sCount[line] - state.blkIndent >= 4) continue
+      if (SAFE_DETAILS_OPEN.test(text)) depth++
+      else if (SAFE_DETAILS_CLOSE.test(text) && --depth === 0) { closeLine = line; break }
     }
-    if (!html) return false
+    // Leave malformed or incomplete HTML as literal source, without swallowing
+    // the rest of the note or trying to auto-close user content.
+    if (closeLine < 0) return false
     if (silent) return true
-    const token = state.push('paper_safe_tag', '', 0)
-    token.block = true
-    token.content = html
-    token.map = [startLine, startLine + 1]
-    state.line = startLine + 1
+    const open = state.push('paper_details_open', 'details', 1)
+    open.block = true
+    open.attrSet('class', 'paper-details')
+    if (openMatch[1]) open.attrSet('open', '')
+    open.map = [startLine, closeLine + 1]
+    let bodyStart = startLine + 1
+    let summary = openMatch[2]
+    if (summary === undefined) {
+      while (bodyStart < closeLine && !lineText(bodyStart)) bodyStart++
+      const match = bodyStart < closeLine ? SAFE_SUMMARY_LINE.exec(lineText(bodyStart)) : null
+      if (match) { summary = match[1]; bodyStart++ }
+    }
+    if (summary !== undefined) {
+      const token = state.push('paper_details_summary', 'summary', 0)
+      token.block = true
+      token.content = summary
+    }
+    state.md.block.tokenize(state, bodyStart, closeLine)
+    const close = state.push('paper_details_close', 'details', -1)
+    close.block = true
+    state.line = closeLine + 1
     return true
-  })
+  }, { alt: ['paragraph', 'reference', 'blockquote', 'list'] })
 
   md.renderer.rules.paper_sup = (tokens, idx) => `<sup>${escapeHtml(tokens[idx].content)}</sup>`
   md.renderer.rules.paper_sub = (tokens, idx) => `<sub>${escapeHtml(tokens[idx].content)}</sub>`
   md.renderer.rules.paper_safe_tag = (tokens, idx) => tokens[idx].content
+  md.renderer.rules.paper_details_open = (tokens, idx) => {
+    const line = tokens[idx].attrGet('data-source-line')
+    return `<details class="paper-details"${tokens[idx].attrIndex('open') >= 0 ? ' open' : ''}${line && /^\d+$/.test(line) ? ` data-source-line="${line}"` : ''}>\n`
+  }
+  md.renderer.rules.paper_details_close = (tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options)
+  md.renderer.rules.paper_details_summary = (tokens, idx, _options, env) => `<summary>${md.renderInline(tokens[idx].content, env)}</summary>\n`
 }
 
 const CALLOUT_META: Record<string, { label: string; icon: string }> = {

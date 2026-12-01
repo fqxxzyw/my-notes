@@ -2,7 +2,19 @@
 
 一款以书柜和立体书架整理 Markdown 的跨端笔记软件，支持 **Windows 桌面版**、**Android 客户端** 与 **浏览器网页版**。可以先离线在本机写作，再连接自己的 GitHub 仓库实现多端同步与离线恢复。
 
-[使用指南](docs/guide.md) · [下载 Windows 单文件版](https://github.com/fqxxzyw/my-notes/releases/latest/download/paper-notes-windows-x64.exe) · [下载 Windows 便携版 ZIP](https://github.com/fqxxzyw/my-notes/releases/latest/download/paper-notes-portable-windows-x64.zip) · [下载 Android APK](https://github.com/fqxxzyw/my-notes/releases/latest/download/paper-notes-android.apk)
+[使用指南](docs/guide.md) · [下载 Windows 安装版](https://github.com/fqxxzyw/my-notes/releases/latest/download/paper-notes-setup-windows-x64.exe) · [下载 Windows 单文件版](https://github.com/fqxxzyw/my-notes/releases/latest/download/paper-notes-windows-x64.exe) · [下载 Windows 便携版 ZIP](https://github.com/fqxxzyw/my-notes/releases/latest/download/paper-notes-portable-windows-x64.zip) · [下载 Android APK（v1.0.7）](https://github.com/fqxxzyw/my-notes/releases/download/v1.0.7/paper-notes-android.apk)
+
+## v1.0.8 更新
+
+本次更新 Windows 桌面版的阅读和 Markdown 编辑体验；Android 客户端请继续使用上方的 v1.0.7。
+
+- **多仓库同步与分享**：同一主工作区可绑定多个 GitHub、Gitee、GitLab 或 GitCode 仓库。首次同步会检查并备份主仓库已有笔记；后续更改按仓库分别记录与重试，目标出现不同内容时会提示冲突，不会强制覆盖。仓库分享链接可选择具体来源，接收方需要拥有所选仓库的访问权限；非 GitHub 链接需要新版桌面端或网页版导入。
+- **阅读进度**：章节卡片以主题色显示进度，可手动标记已读或取消；笔记本展示整体百分比和已读章节数，显示项可在设置中分别开关。阅读进度和已读状态保存在当前设备，不随仓库同步。PDF 等内嵌文档可手动标记已读。
+- **继续阅读**：切换阅读、所见即写、源代码或双栏模式时保留正文位置；重新打开章节时可选择继续上次阅读或从头阅读。
+- **Markdown 嵌套与编辑**：改善引用、列表、表格、链接、代码和折叠详情中的嵌套渲染，修复中文与引号相邻时部分加粗不显示的问题。常见格式支持跨段落和嵌套选区操作，同时保留单步撤销；遇到无法安全修改的选区时会提示并保留原文。
+- **选区与滚动**：修复长文中鼠标选区与文字位置不一致，以及对选中文字使用格式工具时页面跳回顶部的问题。
+
+多仓库同步的待发送记录保存在本机；请勿在同步完成前清除程序数据。主仓库提交中断时，可在同步设置中检查并清除尚未确认的同步快照，再核对主仓库和草稿后重新同步。为保护并发新增的章节，主仓库为 Gitee、GitLab 或 GitCode，或绑定了这些平台作为目标时，暂不支持删除已同步的整本笔记本；单篇章节和书页可按版本核对后删除。
 
 ## 界面预览
 

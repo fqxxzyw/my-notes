@@ -136,6 +136,24 @@ test('GitHub short links and standard GitHub docs URLs parse across all scopes',
   assert.deepEqual(webBook, { kind: 'github', repo: 'alice/notes', scope: 'book', id: 'book1' })
 })
 
+test('repository share links preserve the selected provider and stay compatible with GitHub links', () => {
+  for (const [input, expected] of [
+    ['alice/notes', 'alice/notes'],
+    ['https://gitee.com/alice/notes', 'gitee:alice/notes'],
+    ['https://gitlab.com/alice/notes', 'gitlab:alice/notes'],
+    ['https://gitcode.com/alice/notes', 'gitcode:alice/notes']
+  ]) {
+    const link = share.encodeRepositoryShareLink({ repo: input, scope: 'chapter', id: 'book123', chapterId: 'ch01', title: '示例', ext: 'txt' })
+    assert.ok(link.startsWith(expected.includes(':') ? 'paper-share://repo/v1?' : 'paper-share://gh/v1?'))
+    const parsed = share.decodeShareInput(link)
+    assert.equal(parsed.repo, expected)
+    assert.equal(parsed.chapterId, 'ch01')
+    assert.equal(parsed.scope, 'chapter')
+    assert.equal(parsed.ext, 'txt')
+  }
+  assert.throws(() => share.encodeRepositoryShareLink({ repo: 'https://untrusted.example/alice/notes', scope: 'book', id: 'b' }))
+})
+
 test('share decoder rejects tampered payloads and filters unsafe attachment paths/MIMEs', () => {
   assert.throws(() => share.decodeShareInput(''), /粘贴分享链接/)
   assert.throws(() => share.decodeShareInput('https://example.com/random'), /未识别/)

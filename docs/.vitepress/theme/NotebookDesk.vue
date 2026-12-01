@@ -10,6 +10,7 @@ import CollapsedOutlineRail from './CollapsedOutlineRail.vue'
 import BookShelf from './BookShelf.vue'
 import CabinetGallery from './CabinetGallery.vue'
 import { useCabinets } from './useCabinets'
+import { serializeCatalog } from './cabinetStore'
 import { readRemoteCache, writeRemoteCache, clearRemoteCache, type RemoteSnapshot } from './remoteCache'
 import { addWelcomeNotebook } from './welcomeStore'
 import { prepareWelcomeImport, type WelcomeCandidate } from './welcomeDuplicate'
@@ -18,6 +19,9 @@ import OutlineTree from './OutlineTree.vue'
 import ChapterOrderList from './ChapterOrderList.vue'
 import ThemePicker from './ThemePicker.vue'
 import SettingsModal from './SettingsModal.vue'
+import MultiRepositorySettings from './MultiRepositorySettings.vue'
+import { loadRepositoryTargets } from './repositoryTargets'
+import { computeMirrorReconciliation, createIndexedDBMirrorStorage, createMultiRepositorySyncJournal, mirrorBlobSha, type MirrorChangeInput, type MirrorTransport } from './multiRepositorySync'
 import { createSyncIndicator, type TransferState } from './syncIndicator'
 import { hasUserData } from './workspaceData'
 import { localImageReferences, readDroppedMarkdown, type DroppedMarkdownResult } from './readDroppedMarkdown'
@@ -36,11 +40,14 @@ import { computeDocumentStats, toggleMarkdownTaskAtIndex } from './markdownStats
 import { exportMarkdownFile, exportStandaloneHtml } from './exportDocument'
 import { currentPaperTheme } from './mermaidRenderer'
 import { ensureShelfAudioUnlocked } from './shelfAudio'
+import { readingPositionKey, parseReadingPosition, readingLineOffsets, type ReadingAnchor } from './readingPosition'
+import { useAppSettings } from './appSettings'
+import { loadReadingProgress, recordReadingProgress, setReadingCompleted, bookReadingProgress, estimateReadingProgress, type ReadingProgress } from './readingProgress'
 import {
   base64ToBytes,
   bytesToBase64,
   decodeShareInput,
-  encodeGitHubShareLink,
+  encodeRepositoryShareLink,
   encodeShareLink,
   MAX_OFFLINE_RAW_BYTES,
   MAX_OFFLINE_SINGLE_IMAGE_BYTES,
@@ -58,22 +65,199 @@ import {
 
 const themePickerRef = ref<InstanceType<typeof ThemePicker> | null>(null)
 const settingsModalRef = ref<InstanceType<typeof SettingsModal> | null>(null)
+const { settings } = useAppSettings()
 const headerMenuOpen = ref(false)
 const folderImportMode = ref<'book' | 'cabinet'>('book')
 const editorDisplayMode = ref<EditorDisplayMode>('visual')
 const showBackToTop = ref(false)
+const resumeReadingAnchor = ref<ReadingAnchor | null>(null)
+let readingPositionTimer: ReturnType<typeof setTimeout> | undefined
+let readingReadyTimer: ReturnType<typeof setTimeout> | undefined
+let readingTrackingReady = false
+let readingProgressInteracted = false
+let readingPositionRun = 0
+let stopReadingLayoutWatch: (() => void) | undefined
+const readingProgressRevision = ref(0)
+const chapterReadingStates = computed<Record<string, ReadingProgress>>(() => {
+  readingProgressRevision.value
+  const result: Record<string, ReadingProgress> = {}
+  if (typeof window === 'undefined') return result
+  for (const chapter of chapters.value) result[chapter.id] = loadReadingProgress(localStorage, initialRepository, chapter)
+  return result
+})
+const bookReadingPercent = computed(() => Math.round(bookReadingProgress(chapters.value.map(chapter => chapterReadingStates.value[chapter.id] || { progress: 0, completed: false }))))
+const bookReadCount = computed(() => chapters.value.filter(chapter => chapterReadingStates.value[chapter.id]?.completed).length)
+
+function toggleChapterRead(chapter: Chapter) {
+  try {
+    const completed = !!chapterReadingStates.value[chapter.id]?.completed
+    setReadingCompleted(localStorage, initialRepository, chapter, !completed)
+    readingProgressRevision.value++
+  } catch { error.value = '无法保存阅读进度，请检查本机存储空间。' }
+}
+
+function visibleChapterProgress(): number | null {
+  if (!selectedChapter.value) return null
+  if (view.value === 'edit' && selectedChapterIsMarkdown.value) {
+    const end = markdownEditor.value?.visibleReadingEnd()
+    return end ? estimateReadingProgress(end.offset, content.value.length, end.reachedEnd) : null
+  }
+  if (view.value === 'edit' && selectedChapterIsPlainText.value) {
+    const area = document.querySelector<HTMLTextAreaElement>('.plain-text-area')
+    if (!area) return null
+    const box = area.getBoundingClientRect()
+    const visible = Math.min(box.bottom, window.innerHeight) - Math.max(box.top, 0)
+    if (visible <= 0) return null
+    return Math.min(100, Math.max(0, (area.scrollTop + Math.min(area.clientHeight, visible)) / Math.max(1, area.scrollHeight) * 100))
+  }
+  // Embedded binary viewers (especially PDF) own their own scrolling, which
+  // the page cannot inspect reliably; their completion remains manual.
+  if (!selectedChapterIsMarkdown.value && !selectedChapterIsPlainText.value) return null
+  const article = selectedChapterIsMarkdown.value ? chapterMarkdownRef.value?.articleElement?.() : readingPaper.value?.querySelector<HTMLElement>('.plain-text-read')
+  if (!article) return null
+  const bounds = article.getBoundingClientRect()
+  const viewportTop = Math.max(0, document.querySelector('.archive-header')?.getBoundingClientRect().bottom || 0)
+  if (bounds.top >= window.innerHeight) return null
+  if (bounds.bottom <= viewportTop) return 100
+  if (bounds.bottom <= window.innerHeight + 1) return 100
+  if (!selectedChapterIsMarkdown.value) return Math.max(0, Math.min(100, (window.innerHeight - bounds.top) / Math.max(1, bounds.height) * 100))
+  const blocks = Array.from(article.querySelectorAll<HTMLElement>('[data-source-line]'))
+  let current: HTMLElement | undefined
+  let start = 0
+  for (const block of blocks) {
+    const rect = block.getBoundingClientRect()
+    const offset = sourceLineOffset(Number(block.dataset.sourceLine) || 0)
+    if (rect.top < window.innerHeight && rect.bottom > viewportTop && (!current || offset >= start)) { current = block; start = offset }
+  }
+  if (!current) return null
+  const rect = current.getBoundingClientRect()
+  let end = content.value.length
+  for (const block of blocks) {
+    const offset = sourceLineOffset(Number(block.dataset.sourceLine) || 0)
+    if (offset > start && offset < end) end = offset
+  }
+  const fraction = Math.max(0, Math.min(1, (window.innerHeight - rect.top) / Math.max(1, rect.height)))
+  return estimateReadingProgress(start + (end - start) * fraction, content.value.length)
+}
+function saveChapterReadingProgress() {
+  if (!selectedChapter.value) return
+  const percent = visibleChapterProgress()
+  if (percent === null) return
+  try {
+    recordReadingProgress(localStorage, initialRepository, selectedChapter.value, percent)
+    readingProgressRevision.value++
+  } catch { error.value = '无法保存阅读进度，请检查本机存储空间。' }
+}
+
+function readSavedPosition(chapter: Chapter): ReadingAnchor | null {
+  try {
+    return parseReadingPosition(localStorage.getItem(readingPositionKey(initialRepository, chapter)), content.value.length, window.innerHeight)
+  } catch { return null }
+}
+function readSourcePrefix() { return content.value.match(/^# [^\r\n]+(?:\r?\n|$)/)?.[0].length || 0 }
+const readLineOffsets = computed(() => readingLineOffsets(content.value, readSourcePrefix()))
+function sourceLineOffset(line: number) {
+  return readLineOffsets.value[Math.max(0, Math.floor(line))] ?? content.value.length
+}
+function readAnchor(): ReadingAnchor | null {
+  if (!selectedChapter.value || !selectedChapterIsMarkdown.value) return null
+  if (view.value === 'edit') return markdownEditor.value?.captureReadingAnchor() ?? null
+  const article = chapterMarkdownRef.value?.articleElement?.()
+  if (!article) return null
+  const header = document.querySelector('.archive-header')?.getBoundingClientRect().bottom || 0
+  const top = Math.max(0, header) + 12
+  const blocks = Array.from(article.querySelectorAll<HTMLElement>('[data-source-line]'))
+    .filter(el => el.getBoundingClientRect().bottom > top && el.getBoundingClientRect().top < window.innerHeight)
+  const block = blocks[0]
+  if (!block) return null
+  return { offset: sourceLineOffset(Number(block.dataset.sourceLine) || 0), viewportTop: block.getBoundingClientRect().top }
+}
+function restoreAnchor(anchor: ReadingAnchor) {
+  if (view.value === 'edit') { markdownEditor.value?.restoreReadingAnchor(anchor); return }
+  const article = chapterMarkdownRef.value?.articleElement?.()
+  if (!article) return
+  const blocks = Array.from(article.querySelectorAll<HTMLElement>('[data-source-line]'))
+  let target: HTMLElement | undefined
+  for (const block of blocks) {
+    if (sourceLineOffset(Number(block.dataset.sourceLine) || 0) <= anchor.offset) target = block
+    else break
+  }
+  target ||= blocks[0]
+  if (target) window.scrollBy({ top: target.getBoundingClientRect().top - anchor.viewportTop, behavior: 'auto' })
+}
+function restoreAfterLayout(anchor: ReadingAnchor, run: number) {
+  stopReadingLayoutWatch?.()
+  restoreAnchor(anchor)
+  // Images and diagrams can change the height above the passage after the
+  // first paint. Stop correcting as soon as the user starts interacting.
+  const root = view.value === 'read' ? readingPaper.value : document.querySelector<HTMLElement>('.markdown-editor')
+  if (!root || typeof ResizeObserver === 'undefined') return
+  let timeout: ReturnType<typeof setTimeout>
+  const stop = () => {
+    observer.disconnect()
+    clearTimeout(timeout)
+    for (const name of ['wheel', 'touchstart', 'pointerdown', 'keydown']) window.removeEventListener(name, stop, true)
+    if (stopReadingLayoutWatch === stop) stopReadingLayoutWatch = undefined
+  }
+  const observer = new ResizeObserver(() => { if (run === readingPositionRun) restoreAnchor(anchor); else stop() })
+  stopReadingLayoutWatch = stop
+  observer.observe(root)
+  for (const name of ['wheel', 'touchstart', 'pointerdown', 'keydown']) window.addEventListener(name, stop, { capture: true, once: true })
+  timeout = setTimeout(stop, 1800)
+}
+function saveReadingPosition() {
+  if (!readingTrackingReady || !selectedChapter.value) return
+  // Keep the pending resume anchor intact while still tracking a user who
+  // chooses to scroll and read before answering the prompt.
+  if (!resumeReadingAnchor.value || readingProgressInteracted) saveChapterReadingProgress()
+  if (resumeReadingAnchor.value) return
+  const anchor = readAnchor()
+  if (!anchor) return
+  try { localStorage.setItem(readingPositionKey(initialRepository, selectedChapter.value), JSON.stringify({ version: 1, ...anchor })) } catch { /* Reading still works if local storage is unavailable. */ }
+}
+function scheduleReadingPosition() {
+  if (!readingTrackingReady || (resumeReadingAnchor.value && !readingProgressInteracted)) return
+  clearTimeout(readingPositionTimer)
+  readingPositionTimer = setTimeout(saveReadingPosition, 300)
+}
+function enableReadingTracking(event: Event) {
+  // Opening a chapter scrolls its title into view. Ignore that initial
+  // programmatic movement, but do not lose a deliberate quick scroll and exit.
+  if (event.isTrusted && selectedChapter.value) { readingTrackingReady = true; readingProgressInteracted = true }
+}
+function resumeReading() {
+  const anchor = resumeReadingAnchor.value
+  resumeReadingAnchor.value = null
+  if (!anchor) return
+  window.scrollTo({ top: window.scrollY, behavior: 'auto' })
+  const run = ++readingPositionRun
+  restoreAfterLayout(anchor, run)
+}
+function dismissReadingResume() {
+  resumeReadingAnchor.value = null
+  ++readingPositionRun
+  stopReadingLayoutWatch?.()
+  void nextTick(() => document.getElementById('writing-title')?.scrollIntoView({ block: 'start', behavior: 'auto' }))
+}
 
 function selectEditorMode(mode: EditorDisplayMode) {
+  if ((view.value === 'read' && mode === 'read') || (view.value === 'edit' && mode === editorDisplayMode.value)) return
+  const anchor = readAnchor()
+  const run = ++readingPositionRun
   if (mode === 'read') {
     view.value = 'read'
-    return
+  } else {
+    editorDisplayMode.value = mode
+    view.value = 'edit'
   }
-  editorDisplayMode.value = mode
-  view.value = 'edit'
+  if (anchor) void nextTick(() => requestAnimationFrame(() => {
+    if (run === readingPositionRun) restoreAfterLayout(anchor, run)
+  }))
 }
 
 function handleWindowScroll() {
   showBackToTop.value = typeof window !== 'undefined' && window.scrollY > 360
+  scheduleReadingPosition()
 }
 
 function scrollToTop() {
@@ -98,12 +282,18 @@ const shareMode = ref<'offline' | 'github'>('offline')
 const shareIncludeImages = ref(true)
 const shareCopied = ref(false)
 const shareLinkTextarea = ref<HTMLTextAreaElement | null>(null)
+const shareRepository = ref('')
+const verifiedRepositoryLink = ref('')
+const shareRepositoryBusy = ref(false)
+const shareRepositoryError = ref('')
+let shareRepositoryRun = 0
 
 const activeShareLink = computed(() => {
   const modal = shareModal.value
   if (!modal) return { link: '', webUrl: '', tooLarge: false, overMemoryLimit: false, rawBytes: 0, charLength: 0 }
-  if (shareMode.value === 'github' && modal.githubLink) {
-    return { link: modal.githubLink, webUrl: '', tooLarge: false, overMemoryLimit: false, rawBytes: 0, charLength: modal.githubLink.length }
+  if (shareMode.value === 'github') {
+    const link = verifiedRepositoryLink.value
+    return { link, webUrl: '', tooLarge: false, overMemoryLimit: false, rawBytes: 0, charLength: link.length }
   }
   if (modal.offlineBlockedReason) {
     return { link: '', webUrl: '', tooLarge: true, overMemoryLimit: true, rawBytes: MAX_OFFLINE_RAW_BYTES + 1, charLength: 0 }
@@ -204,19 +394,69 @@ function presentShareModal(
 ) {
   const summary = summaryOverride || summarizeSharePayload(payload)
   shareModal.value = { payload, summary, githubLink, omittedBinaryCount, omittedLargeImages, offlineBlockedReason }
+  ++shareRepositoryRun
+  shareRepository.value = initialRepository
+  verifiedRepositoryLink.value = ''
+  shareRepositoryError.value = ''
+  shareRepositoryBusy.value = false
   shareIncludeImages.value = !offlineBlockedReason && summary.imageCount > 0
   shareCopied.value = false
   if (offlineBlockedReason) {
     shareMode.value = githubLink ? 'github' : 'offline'
+    if (githubLink) void verifyShareRepository()
     return
   }
   // Auto-prefer GitHub short link if offline payload exceeds safe size and GitHub link is available.
   const probe = encodeShareLink(payload)
   if ((probe.tooLarge || probe.overMemoryLimit) && githubLink) {
     shareMode.value = 'github'
+    void verifyShareRepository()
   } else {
     shareMode.value = 'offline'
     if ((probe.tooLarge || probe.overMemoryLimit) && summary.imageCount > 0) shareIncludeImages.value = false
+  }
+}
+
+async function verifyShareRepository() {
+  const modal = shareModal.value
+  const target = shareRepository.value
+  const run = ++shareRepositoryRun
+  verifiedRepositoryLink.value = ''
+  shareRepositoryError.value = ''
+  if (!modal?.githubLink || !target) return
+  shareRepositoryBusy.value = true
+  const candidate = createNotebookStore(target)
+  try {
+    const reference = decodeShareInput(modal.githubLink)
+    if (reference.kind === 'offline') throw new Error('分享内容无效。')
+    const token = await readTargetCredential(target)
+    if (!token) throw new Error('此仓库尚未连接，请先更新令牌。')
+    candidate.setToken(token)
+    await candidate.readHead()
+    if (reference.scope === 'chapter') {
+      if (!reference.chapterId) throw new Error('章节标识缺失。')
+      await candidate.readChapter(reference.id, reference.chapterId, reference.ext)
+    } else if (reference.scope === 'page') await candidate.readPage(reference.id, reference.ext)
+    else if (reference.scope === 'book') {
+      if (!(await candidate.listNotebooks()).some(book => book.id === reference.id)) throw new Error('这个仓库尚未同步该笔记本。')
+    } else {
+      const catalogVersion = await candidate.readCatalog(false)
+      if (!catalogVersion.catalog.cabinets.some(cabinet => cabinet.id === reference.id)) throw new Error('这个仓库尚未同步该书柜。')
+      const expectedIds = books.value.filter(book => catalog.assigned(book.id) === reference.id).map(book => book.id)
+      if (expectedIds.length) {
+        const [remoteBooks, remotePages] = await Promise.all([candidate.listNotebooks(), candidate.listPages()])
+        const remoteIds = new Set([...remoteBooks.map(book => book.id), ...remotePages.map(page => pageBookId(page.id))])
+        if (expectedIds.some(id => !remoteIds.has(id) || (catalogVersion.catalog.assignments[id] || 'general') !== reference.id)) {
+          throw new Error('这个仓库尚未完整同步该书柜。')
+        }
+      }
+    }
+    if (run === shareRepositoryRun && shareModal.value === modal) verifiedRepositoryLink.value = encodeRepositoryShareLink({ ...reference, repo: target })
+  } catch {
+    if (run === shareRepositoryRun && shareModal.value === modal) shareRepositoryError.value = '无法在所选仓库找到此内容；请先完成该仓库同步并检查令牌。'
+  } finally {
+    candidate.clearToken()
+    if (run === shareRepositoryRun) shareRepositoryBusy.value = false
   }
 }
 
@@ -284,9 +524,8 @@ async function openShareCabinet(cabinetId: string) {
       createdAt: new Date().toISOString(),
       cabinet: { title: cab.title, books: offlineBlockedReason ? [] : sharedBooks, pages: offlineBlockedReason ? [] : sharedPages }
     }
-    const cabinetSynced = cab.id === 'general' || !catalog.journal.value.created?.[cab.id]
-    const ghLink = connected.value && initialRepository && cabinetSynced && cabItems.some(item => !!item.sha)
-      ? encodeGitHubShareLink({ repo: initialRepository, scope: 'cabinet', id: cab.id, title: cab.title })
+    const ghLink = initialRepository
+      ? encodeRepositoryShareLink({ repo: initialRepository, scope: 'cabinet', id: cab.id, title: cab.title })
       : null
     const summaryOverride: ShareSummary | undefined = offlineBlockedReason
       ? {
@@ -342,8 +581,8 @@ async function openShareBook(book: ShelfBook) {
         ...(attachments.length ? { attachments } : {})
       }
     }
-    const ghLink = connected.value && initialRepository && book.sha
-      ? encodeGitHubShareLink({ repo: initialRepository, scope: 'book', id: book.id, title: book.title })
+    const ghLink = initialRepository
+      ? encodeRepositoryShareLink({ repo: initialRepository, scope: 'book', id: book.id, title: book.title })
       : null
     presentShareModal(payload, ghLink, omittedBinaryCount, omittedLarge, offlineBlockedReason)
   })
@@ -391,13 +630,14 @@ async function openShareChapter(chapter: Chapter, ownerBook: ShelfBook | null = 
             ...(attachments.length ? { attachments } : {})
           }
         }
-    const ghLink = connected.value && initialRepository && chapter.sha
-      ? encodeGitHubShareLink({
+    const ghLink = initialRepository
+      ? encodeRepositoryShareLink({
           repo: initialRepository,
           scope: isPage ? 'page' : 'chapter',
           id: isPage ? pageId(chapter.bookId) : chapter.bookId,
           ...(isPage ? {} : { chapterId: chapter.id }),
-          title: chapter.title
+          title: chapter.title,
+          ...(chapter.ext === 'txt' ? { ext: 'txt' as const } : {})
         })
       : null
     presentShareModal(payload, ghLink, 0, omittedLarge, offlineBlockedReason)
@@ -424,13 +664,14 @@ async function fetchGitHubSharePayload(ref: GitHubShareRef): Promise<PaperShareP
   const parsed = parseRepository(ref.repo)
   const remoteStore = createNotebookStore(ref.repo)
   let hasToken = false
-  if (connected.value && initialRepository === ref.repo) {
-    const token = await readCredential().catch(() => null)
+  if ((connected.value && initialRepository === ref.repo) || additionalRepositories.value.includes(ref.repo)) {
+    const token = await readTargetCredential(ref.repo).catch(() => null)
     if (token) {
       remoteStore.setToken(token)
       hasToken = true
     }
   }
+  if (parsed.provider !== 'github') await remoteStore.readHead()
 
   // Fast, rate-limit-free public GitHub reader: uses 1 single Git Trees call + raw.githubusercontent.com
   // so unauthenticated users can import an entire 50-chapter cabinet without hitting GitHub's 60 req/hr API cap!
@@ -549,7 +790,7 @@ async function fetchGitHubSharePayload(ref: GitHubShareRef): Promise<PaperShareP
   }
 
   if (ref.scope === 'page') {
-    const page = await remoteStore.readPage(ref.id)
+    const page = await remoteStore.readPage(ref.id, ref.ext)
     const attachments = page.ext === 'txt' ? [] : await collectRemoteImages(null, [page.content])
     return {
       v: 1,
@@ -559,7 +800,7 @@ async function fetchGitHubSharePayload(ref: GitHubShareRef): Promise<PaperShareP
   }
   if (ref.scope === 'chapter') {
     if (!ref.chapterId) throw new Error('GitHub 章节分享链接缺少章节标识。')
-    const ch = await remoteStore.readChapter(ref.id, ref.chapterId)
+    const ch = await remoteStore.readChapter(ref.id, ref.chapterId, ref.ext)
     const attachments = ch.ext === 'txt' ? [] : await collectRemoteImages(ref.id, [ch.content])
     return {
       v: 1,
@@ -639,7 +880,7 @@ async function parseShareLinkInput(rawOverride?: string) {
     if (parsed.kind === 'offline') {
       payload = parsed.payload
     } else {
-      sourceLabel = `GitHub 仓库：${parsed.repo}`
+      sourceLabel = `${parseRepository(parsed.repo).providerLabel} 仓库：${parseRepository(parsed.repo).slug}`
       payload = await fetchGitHubSharePayload(parsed)
     }
     const summary = summarizeSharePayload(payload)
@@ -869,6 +1110,11 @@ function checkInitialShareHash() {
 const initialRepository = getConfiguredRepository()
 const repository = ref(initialRepository)
 const repositoryInput = ref(initialRepository)
+const additionalRepositories = ref<string[]>([])
+const additionalRepositoriesError = ref('')
+const additionalRepositoryPendingCounts = ref<Record<string, number>>({})
+const unconfirmedMirrorCount = ref(0)
+const additionalRepositoryResults = ref<Record<string, string>>({})
 const changingRepository = ref(false)
 const hasLegacyWorkspace = ref(false)
 const hasUnboundWorkspace = ref(false)
@@ -942,7 +1188,7 @@ const editorSidebarTabPreference = 'paper-notes-editor-sidebar-tab'
 const archiveHeader = ref<HTMLElement | null>(null)
 const editorStickyTop = ref(66)
 let headerResizeObserver: ResizeObserver | undefined
-const markdownEditor = ref<{ focusHeading: (offset: number) => void; applyOutlineChange: (before: string, after: string, focus: number) => string; openFind?: (withReplace?: boolean) => void } | null>(null)
+const markdownEditor = ref<{ focusHeading: (offset: number) => void; applyOutlineChange: (before: string, after: string, focus: number) => string; openFind?: (withReplace?: boolean) => void; captureReadingAnchor: () => ReadingAnchor | null; restoreReadingAnchor: (anchor: ReadingAnchor) => void; visibleReadingEnd: () => { offset: number; reachedEnd: boolean } | null } | null>(null)
 const chapterMarkdownRef = ref<{ scrollToHeading: (target: string) => boolean; articleElement?: () => HTMLElement | null } | null>(null)
 const linkHistory = ref<Array<{ bookId: string; chapterId: string; title: string }>>([])
 const currentStats = computed(() => computeDocumentStats(content.value))
@@ -1055,13 +1301,266 @@ async function readCredential(): Promise<string | null> {
   if (!initialRepository) return null
   return isDesktop.value ? await desktopRequest('token.get') : localStorage.getItem(credentialKey)
 }
+async function readTargetCredential(targetRepository: string): Promise<string | null> {
+  const target = normalizeRepository(targetRepository)
+  return isDesktop.value ? await desktopRequest('token.get', undefined, target) : localStorage.getItem(namespaceKey('paper-notes-github-token', target))
+}
 async function saveCredential(token: string, targetRepository = initialRepository): Promise<void> {
   if (isDesktop.value) await desktopRequest('token.set', token, targetRepository)
   else localStorage.setItem(namespaceKey('paper-notes-github-token', targetRepository), token)
 }
+async function clearTargetCredential(targetRepository: string): Promise<void> {
+  const target = normalizeRepository(targetRepository)
+  if (isDesktop.value) await desktopRequest('token.clear', undefined, target)
+  else localStorage.removeItem(namespaceKey('paper-notes-github-token', target))
+}
+function loadAdditionalRepositories() {
+  if (!initialRepository) { additionalRepositories.value = []; additionalRepositoriesError.value = ''; return }
+  try {
+    additionalRepositories.value = loadRepositoryTargets(initialRepository); additionalRepositoriesError.value = ''
+    if (additionalRepositories.value.length) void updateSecondaryCounts().catch(() => { additionalRepositoriesError.value = '无法读取多仓库待同步记录；请检查本机存储。' })
+  }
+  catch { additionalRepositoriesError.value = '无法读取其他同步仓库，原记录已保留；请检查本机存储。' }
+}
+function handleAdditionalRepositoriesChange(targets: string[]) {
+  additionalRepositories.value = targets
+  additionalRepositoriesError.value = ''
+  void updateSecondaryCounts().catch(() => { additionalRepositoriesError.value = '无法读取多仓库待同步记录；请检查本机存储。' })
+}
 async function clearCredential(): Promise<void> {
   if (isDesktop.value) await desktopRequest('token.clear')
   else localStorage.removeItem(credentialKey)
+}
+
+// Secondary repositories keep their own durable outbox and Git baselines.
+// The primary workspace remains the owner of the note and attachment data.
+let secondaryJournal: ReturnType<typeof createMultiRepositorySyncJournal> | undefined
+function getSecondaryJournal() {
+  if (!initialRepository) throw new Error('请先连接主仓库。')
+  return secondaryJournal ||= createMultiRepositorySyncJournal(createIndexedDBMirrorStorage(), initialRepository)
+}
+async function pendingCountFor(target: string): Promise<number> {
+  return getSecondaryJournal().pendingFor(target)
+}
+async function updateSecondaryCounts() {
+  const counts: Record<string, number> = {}
+  for (const target of additionalRepositories.value) counts[target] = await pendingCountFor(target)
+  additionalRepositoryPendingCounts.value = counts
+  unconfirmedMirrorCount.value = (await getSecondaryJournal().list()).filter(job => job.gate && !job.gate.confirmed && Object.keys(job.targets).some(target => additionalRepositories.value.includes(target))).length
+}
+async function withTargetStore<T>(target: string, action: (candidate: ReturnType<typeof createNotebookStore>) => Promise<T>): Promise<T> {
+  if (target === initialRepository) {
+    if (!connected.value) throw new Error('主仓库未连接。')
+    return action(store)
+  }
+  if (!additionalRepositories.value.includes(target)) throw new Error('仓库已解除绑定。')
+  const token = await readTargetCredential(target)
+  if (!token) throw new Error('目标仓库令牌不可用。')
+  const candidate = createNotebookStore(target)
+  candidate.setToken(token)
+  try { return await action(candidate) } finally { candidate.clearToken() }
+}
+function secondaryTransport(): MirrorTransport {
+  return {
+    async readCurrent(target, paths) {
+      return withTargetStore(target, async candidate => {
+        const values = await candidate.readCurrentFiles(paths)
+        return Object.fromEntries(paths.map(path => [path, values[path] || '']))
+      })
+    },
+    async commit(target, changes, expected) {
+      await withTargetStore(target, async candidate => {
+        const files = changes.map(change => {
+          if (change.kind === 'delete') return { path: change.path, bytes: null }
+          if (change.kind === 'text' && typeof change.content === 'string') return { path: change.path, bytes: new TextEncoder().encode(change.content) }
+          if (change.kind === 'attachment' && change.bytes instanceof Uint8Array) return { path: change.path, bytes: change.bytes }
+          throw new Error('待同步文件缺失，已停止提交。')
+        })
+        await candidate.commitMirrorFiles(files, expected)
+      })
+    },
+    async loadAttachment(reference) {
+      if (reference.includes('/assets/')) return (await getAttachment(initialRepository, reference))?.bytes || null
+      if (reference.includes('/files/')) return (await getDocumentFile(initialRepository, reference))?.bytes || null
+      return null
+    }
+  }
+}
+async function discardUnconfirmedMirrorSnapshots() {
+  if (writing || busy.value) return
+  try {
+    const journal = getSecondaryJournal()
+    const jobs = (await journal.list()).filter(job => job.gate && !job.gate.confirmed && Object.keys(job.targets).some(target => additionalRepositories.value.includes(target)))
+    if (!jobs.length) { await updateSecondaryCounts(); return }
+    if (!window.confirm(`有 ${jobs.length} 项同步快照的主仓库结果无法确认。清除这些未发送的快照后，可以重新同步主仓库当前内容；本地草稿和仓库文件不会被删除。请先确认主仓库中的内容，再继续。`)) return
+    await journal.discardUnconfirmed(jobs.map(job => job.id))
+    await updateSecondaryCounts()
+    notice.value = '未确认的同步快照已清除。请检查主仓库和本地草稿，然后重新同步。'
+  } catch (cause) { error.value = message(cause) }
+}
+async function retrySecondaryJobs() {
+  if (!additionalRepositories.value.length) return []
+  const journal = getSecondaryJournal()
+  const results = []
+  for (const job of await journal.list()) {
+    if (Object.values(job.targets).every(target => target.status === 'complete')) { await journal.clearCompleted(job.id); continue }
+    if (!Object.keys(job.targets).some(target => additionalRepositories.value.includes(target) && job.targets[target].status !== 'complete')) continue
+    const result = await journal.run(job.id, secondaryTransport())
+    results.push(result)
+    recordSecondaryResult(result.targets)
+    if (Object.values(result.targets).every(target => target.status === 'complete')) await journal.clearCompleted(result.id)
+  }
+  await updateSecondaryCounts()
+  return results
+}
+
+function recordSecondaryResult(targets: Record<string, { status: string; reason?: string }>) {
+  const next = { ...additionalRepositoryResults.value }
+  for (const [target, state] of Object.entries(targets)) {
+    if (!additionalRepositories.value.includes(target)) continue
+    next[target] = state.status === 'complete' ? '已同步' : state.status === 'conflict' ? `存在冲突：${state.reason || '请检查远端内容'}` : state.reason || '等待同步'
+  }
+  additionalRepositoryResults.value = next
+}
+
+async function makeMirrorInputs(
+  files: Awaited<ReturnType<typeof store.prepareMirrorBatch>>,
+  chapters: Chapter[], pages: Page[], images: NoteAttachment[]
+): Promise<MirrorChangeInput[]> {
+  const references = new Map<string, string>()
+  for (const image of images) references.set(image.path, image.path)
+  for (const chapter of chapters) if (isBinaryDocumentExt(chapter.ext) && chapter.filePath) {
+    references.set(`docs/notebooks/${chapter.bookId}/${chapter.id}.${normalizeFileExt(chapter.ext)}`, chapter.filePath)
+  }
+  for (const page of pages) if (isBinaryDocumentExt(page.ext) && page.filePath) {
+    references.set(`docs/pages/${page.id}.${normalizeFileExt(page.ext)}`, page.filePath)
+  }
+  const changes: MirrorChangeInput[] = []
+  for (const file of files) {
+    if (!(file.bytes instanceof Uint8Array)) throw new Error('同步快照缺少文件内容。')
+    const reference = references.get(file.path)
+    if (reference) changes.push({ path: file.path, kind: 'attachment', reference, sha: await mirrorBlobSha(file.bytes) })
+    else {
+      let content: string
+      try { content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(file.bytes) }
+      catch { throw new Error('同步快照含有无法识别的二进制文件，已停止提交。') }
+      changes.push({ path: file.path, kind: 'text', content })
+    }
+  }
+  return changes
+}
+
+async function capturePrimaryMirrorSnapshot(): Promise<MirrorChangeInput[]> {
+  const head = await store.readHead()
+  const [remoteBooks, rawPages, remoteCatalog] = await Promise.all([store.listNotebooks(), store.listPages(), store.readCatalog(false)])
+  const input: MirrorChangeInput[] = []
+  const paths = new Set<string>()
+  const readText = async (path: string) => {
+    try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await store.readMirrorFileBytes(path)) }
+    catch { throw new Error('无法读取完整的主仓库同步快照，请检查网络及文件编码。') }
+  }
+  const exactText = async (path: string, value: string, sha: string) =>
+    await mirrorBlobSha(new TextEncoder().encode(value)) === sha ? value : await readText(path)
+  const cacheDocument = async (path: string, bytes: Uint8Array | undefined, sha: string) => {
+    if (!(bytes instanceof Uint8Array) || !bytes.length || await mirrorBlobSha(bytes) !== sha) throw new Error('远端文档校验失败，未进行首次同步。')
+    const existing = await getDocumentFile(initialRepository, path)
+    if (existing && !sameImageBytes(existing.bytes, bytes)) throw new Error('本机存在同名但内容不同的文档，未进行首次同步。')
+    if (!existing) await putDocumentFile(initialRepository, { path, bytes })
+  }
+  if (remoteCatalog.sha) input.push({ path: 'docs/cabinets.json', kind: 'text', content: await readText('docs/cabinets.json') })
+  for (const book of remoteBooks) {
+    const index = `docs/notebooks/${book.id}/index.md`
+    input.push({ path: index, kind: 'text', content: await readText(index) })
+    const remoteChapters = await store.listChapters(book.id)
+    for (const raw of remoteChapters) {
+      const path = `docs/notebooks/${raw.bookId}/${raw.id}.${normalizeFileExt(raw.ext)}`
+      if (isBinaryDocumentExt(raw.ext)) {
+        const reference = `docs/notebooks/${raw.bookId}/files/${raw.sha.slice(0, 32)}.${normalizeFileExt(raw.ext)}`
+        await cacheDocument(reference, raw.binaryBytes, raw.sha)
+        input.push({ path, kind: 'attachment', reference, sha: raw.sha })
+        raw.binaryBytes = undefined
+      } else {
+        input.push({ path, kind: 'text', content: await exactText(path, raw.content, raw.sha) })
+        if (isMarkdownExt(raw.ext)) for (const reference of chapterAttachmentReferences(raw)) paths.add(reference.path)
+      }
+    }
+  }
+  for (const raw of rawPages) {
+    const path = `docs/pages/${raw.id}.${normalizeFileExt(raw.ext)}`
+    if (isBinaryDocumentExt(raw.ext)) {
+      const reference = `docs/pages/files/${raw.sha.slice(0, 32)}.${normalizeFileExt(raw.ext)}`
+      await cacheDocument(reference, raw.binaryBytes, raw.sha)
+      input.push({ path, kind: 'attachment', reference, sha: raw.sha })
+      raw.binaryBytes = undefined
+    } else {
+      input.push({ path, kind: 'text', content: await exactText(path, raw.content, raw.sha) })
+      if (isMarkdownExt(raw.ext)) for (const reference of chapterAttachmentReferences(pageAsChapter(raw))) paths.add(reference.path)
+    }
+  }
+  for (const path of paths) {
+    const image = await store.readAttachment(path)
+    const local = await getAttachment(initialRepository, path)
+    if (local && !sameImageBytes(local.bytes, image.bytes)) throw new Error('本机图片与主仓库同名附件不同，未进行首次同步。')
+    if (!local) await putAttachment(initialRepository, image)
+    input.push({ path, kind: 'attachment', reference: path, sha: image.sha || await mirrorBlobSha(image.bytes) })
+  }
+  if (await store.readHead() !== head) throw new Error('主仓库在准备首次同步时发生变化，请重试。')
+  return input
+}
+
+async function ensureSecondaryBootstrap() {
+  if (additionalRepositoriesError.value) throw new Error(additionalRepositoriesError.value)
+  const targets = [...additionalRepositories.value]
+  if (!targets.length) return
+  const journal = getSecondaryJournal()
+  // Earlier snapshots must be checked before creating another full snapshot.
+  await retrySecondaryJobs()
+  const existingJobs = await journal.list()
+  const needed: string[] = []
+  for (const target of targets) if (await journal.needsBootstrap(target)) {
+    const queued = existingJobs.find(job => job.fullSnapshot && job.targets[target] && job.targets[target].status !== 'complete')
+    if (queued?.gate && !queued.gate.confirmed) throw new Error('主仓库的首次同步快照尚未确认，请检查主仓库后重试。')
+    if (!queued) needed.push(target)
+  }
+  if (!needed.length) return
+  for (const target of needed) {
+    if (await journal.pendingFor(target)) throw new Error(`${parseRepository(target).providerLabel} 还有未完成的首次同步，请先检查仓库冲突。`)
+  }
+  const input = await capturePrimaryMirrorSnapshot()
+  if (!input.length) {
+    for (const target of needed) await journal.markEmptyBootstrap(target)
+    return
+  }
+  const job = await journal.enqueue(input, needed, { gateRepository: initialRepository, fullSnapshot: true })
+  const result = await journal.run(job, secondaryTransport())
+  recordSecondaryResult(result.targets)
+  await updateSecondaryCounts()
+  if (result.gate && !result.gate.confirmed) throw new Error('主仓库在首次同步期间发生变化，请重试。')
+  const failures = needed.filter(target => result.targets[target]?.status !== 'complete')
+  if (failures.length) error.value = `部分仓库首次同步未完成：${failures.map(target => parseRepository(target).slug).join('、')}。待同步记录已保留。`
+}
+
+// A restore or another device can change the primary without creating a local
+// draft. Reconcile its current note paths when the user explicitly syncs,
+// using each destination's last acknowledged blobs as its conflict baseline.
+async function reconcileSecondaryRepositories() {
+  const journal = getSecondaryJournal()
+  const targets: string[] = []
+  for (const target of additionalRepositories.value) {
+    if (!(await journal.needsBootstrap(target)) && !(await journal.pendingFor(target))) targets.push(target)
+  }
+  if (!targets.length) return
+  const snapshot = await capturePrimaryMirrorSnapshot()
+  for (const target of targets) {
+    const baseline = await journal.baselinesFor(target)
+    const differences = await computeMirrorReconciliation(snapshot, baseline)
+    // Include unchanged source files too: otherwise an independently edited
+    // target would look synchronized until the primary is edited again.
+    const changes = [...snapshot, ...differences.filter(change => change.kind === 'delete')]
+    if (!changes.length) continue
+    await journal.enqueue(changes, [target], { gateRepository: initialRepository })
+  }
+  await retrySecondaryJobs()
 }
 
 // Older versions used one unscoped workspace. Never assign it to a repository
@@ -1983,6 +2482,9 @@ function mergeBooks(remoteBooks: ShelfBook[], useSnapshot: boolean): ShelfBook[]
 }
 function openCabinet(id = '') {
   if (!saveDraft()) return
+  saveReadingPosition()
+  stopReadingLayoutWatch?.()
+  ++readingPositionRun
   if (id && !catalog.cabinets.value.some(cabinet => cabinet.id === id)) { error.value = '书柜不存在，请刷新目录。'; return }
   ++bookRun
   activeCabinet.value = id
@@ -1997,6 +2499,9 @@ function openCabinet(id = '') {
 }
 function backToChapters() {
   if (!saveDraft()) return
+  saveReadingPosition()
+  stopReadingLayoutWatch?.()
+  ++readingPositionRun
   linkHistory.value = []
   if (selectedBook.value?.kind === 'page') { openCabinet(activeCabinet.value); return }
   selectedChapter.value = null
@@ -2533,6 +3038,9 @@ function reorderChapters(ids: string[]) {
 }
 async function openBook(book: Notebook) {
   if (!saveDraft()) return
+  saveReadingPosition()
+  stopReadingLayoutWatch?.()
+  ++readingPositionRun
   const request = ++bookRun
   clearMessages()
   activeCabinet.value = catalog.assigned(book.id)
@@ -2554,6 +3062,14 @@ async function openBook(book: Notebook) {
 }
 function openChapter(chapter: Chapter) {
   if (!saveDraft()) return
+  saveReadingPosition()
+  stopReadingLayoutWatch?.()
+  clearTimeout(readingPositionTimer)
+  clearTimeout(readingReadyTimer)
+  readingTrackingReady = false
+  readingProgressInteracted = false
+  ++readingPositionRun
+  resumeReadingAnchor.value = null
   clearMessages()
   suspendDraft = true
   selectedChapter.value = normalizeChapterTitle(chapter)
@@ -2572,8 +3088,10 @@ function openChapter(chapter: Chapter) {
     } catch { error.value = '无法读取本地草稿。' }
   }
   suspendDraft = false
+  resumeReadingAnchor.value = readSavedPosition(chapter)
   view.value = 'read'
   void nextTick(() => document.getElementById('writing-title')?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+  readingReadyTimer = setTimeout(() => { readingTrackingReady = true; scheduleReadingPosition() }, 1000)
 }
 async function refresh() {
   transferIndicator.dismissCompletion()
@@ -2939,6 +3457,8 @@ async function performBatch(keys: string[], bookIds: string[], cabinetIds: strin
   let catalogPrepared = false
   let transfer: number | undefined
   try {
+    if (additionalRepositoriesError.value) throw new Error(additionalRepositoriesError.value)
+    if (additionalRepositories.value.length) await ensureSecondaryBootstrap()
     const scopedBookIds = [...new Set([...bookIds, ...entries.map(item => item.bookId)])]
     const catalogChange = catalog.prepare(scopedBookIds, cabinetIds)
     catalogPrepared = !!catalogChange
@@ -2964,7 +3484,21 @@ async function performBatch(keys: string[], bookIds: string[], cabinetIds: strin
         documents.push(stored)
       }
     }
-    const result = await store.syncBatch([...newBooks, ...changedBooks], entries.filter(item => !isPageBookId(item.bookId)).map(item => item.chapter), catalogChange, entries.filter(item => isPageBookId(item.bookId)).map(item => chapterAsPage(item.chapter)), images, documents)
+    // Freeze the exact bytes before the primary write: an edit made while a
+    // network request is in flight belongs to a subsequent synchronization.
+    const submittedBooks = [...newBooks, ...changedBooks].map(book => ({ ...book, ...(book.chapterOrder ? { chapterOrder: [...book.chapterOrder] } : {}) }))
+    const submittedChapters = entries.filter(item => !isPageBookId(item.bookId)).map(item => ({ ...item.chapter }))
+    const submittedPages = entries.filter(item => isPageBookId(item.bookId)).map(item => ({ ...chapterAsPage(item.chapter) }))
+    const submittedCatalog = catalogChange ? JSON.parse(JSON.stringify(catalogChange)) as typeof catalogChange : undefined
+    const submittedImages = images.map(image => ({ ...image, bytes: image.bytes.slice() }))
+    const submittedDocuments = documents.map(doc => ({ ...doc, bytes: doc.bytes.slice() }))
+    if (additionalRepositories.value.length) {
+      const prepared = await store.prepareMirrorBatch(submittedBooks, submittedChapters, submittedCatalog, submittedPages, submittedImages, submittedDocuments)
+      const pending = await makeMirrorInputs(prepared, submittedChapters, submittedPages, submittedImages)
+      await getSecondaryJournal().enqueue(pending, [...additionalRepositories.value], { gateRepository: initialRepository })
+      await updateSecondaryCounts()
+    }
+    const result = await store.syncBatch(submittedBooks, submittedChapters, submittedCatalog, submittedPages, submittedImages, submittedDocuments)
     const completedChapters = [...result.chapters, ...result.pages.map(pageAsChapter)]
     updateOfflineAfterCommit(result.parent, result.head, { books: result.books, chapters: result.chapters, pages: result.pages, catalog: result.catalog })
     if (catalogChange && !result.catalog) throw new Error('GitHub 未返回书柜目录版本，请保留本地整理后重试。')
@@ -3024,6 +3558,12 @@ async function performBatch(keys: string[], bookIds: string[], cabinetIds: strin
       } catch { throw new Error('内容已提交到 GitHub，但浏览器无法保存后续本地修改。请立即复制草稿。') }
       if (selectedChapter.value && chapterKey(selectedChapter.value) === key) selectedChapter.value = resultChapter
     }
+    if (additionalRepositories.value.length) {
+      try {
+        await retrySecondaryJobs()
+        if (Object.values(additionalRepositoryPendingCounts.value).some(count => count > 0)) error.value = '主仓库已同步；部分其他仓库仍有待同步或冲突，请在同步设置中查看并重试。'
+      } catch { error.value = '主仓库已同步，但其他仓库同步未完成；待同步记录已保留，请重试。' }
+    }
     transferIndicator.success(transfer)
   } catch (e) {
     if (transfer !== undefined) transferIndicator.fail(transfer)
@@ -3049,6 +3589,20 @@ async function syncSelected() {
   if (autoSave.value && (autoKeys.size || autoBooks.size || autoCabinets.size || autoMoves.size)) scheduleAuto()
 }
 
+async function syncSecondaryOnly() {
+  if (!connected.value || writing || busy.value) { error.value = '请先连接主仓库并等待当前操作完成。'; return }
+  clearMessages()
+  notice.value = '正在核对主仓库并同步其他仓库，笔记较多时可能需要一些时间。'
+  const ok = await run(async () => {
+    await ensureSecondaryBootstrap()
+    await retrySecondaryJobs()
+    await reconcileSecondaryRepositories()
+    if (Object.values(additionalRepositoryPendingCounts.value).some(count => count > 0)) throw new Error('部分仓库仍有待同步或冲突，请检查同步设置。')
+  })
+  if (ok) notice.value = '各仓库的待同步内容已处理。'
+  else notice.value = ''
+}
+
 async function syncFromHeader() {
   transferIndicator.dismissCompletion()
   if (!saveDraft()) return
@@ -3056,6 +3610,7 @@ async function syncFromHeader() {
   if (selectedChapter.value && (dirty.value || !selectedChapter.value.sha)) { await sync(); return }
   if (selectedBook.value && bookDescriptionDrafts.value[selectedBook.value.id]) { await syncBook(); return }
   if (catalog.pending.value) { await syncCatalog(); return }
+  if (additionalRepositories.value.length) { await syncSecondaryOnly(); return }
   if (view.value === 'edit') { view.value = 'read'; await nextTick() }
   const panel = document.querySelector<HTMLDetailsElement>('details.batch-box:not(.delete-manager)')
   if (panel) {
@@ -3200,12 +3755,49 @@ async function deleteManaged(wholeBooks: Notebook[], selectedChapters: Chapter[]
     writing = true
     try {
       if (remotePayload.length || remoteChapters.length || remotePagePayload.length) {
+        if (additionalRepositoriesError.value) throw new Error(additionalRepositoriesError.value)
+        if (additionalRepositories.value.length) {
+          if (remotePayload.length && additionalRepositories.value.some(target => parseRepository(target).provider !== 'github')) {
+            throw new Error('已绑定非 GitHub 仓库时，暂不能安全地同时删除整本笔记。请先逐篇删除或解除该仓库绑定；所有数据均已保留。')
+          }
+          await ensureSecondaryBootstrap()
+          const deletions: MirrorChangeInput[] = []
+          for (const group of remotePayload) {
+            deletions.push({ path: `docs/notebooks/${group.book.id}/index.md`, kind: 'delete' })
+            for (const chapter of group.chapters) deletions.push({ path: `docs/notebooks/${chapter.bookId}/${chapter.id}.${normalizeFileExt(chapter.ext)}`, kind: 'delete' })
+          }
+          for (const chapter of remoteChapters) deletions.push({ path: `docs/notebooks/${chapter.bookId}/${chapter.id}.${normalizeFileExt(chapter.ext)}`, kind: 'delete' })
+          for (const page of remotePagePayload) deletions.push({ path: `docs/pages/${page.id}.${normalizeFileExt(page.ext)}`, kind: 'delete' })
+          // GitHub's primary delete also removes cabinet assignments in the
+          // same commit. Queue the identical catalog bytes before that commit.
+          if (parseRepository(initialRepository).provider === 'github' && (remotePayload.length || remotePagePayload.length)) {
+            const base = await store.readCatalog(false)
+            if (base.sha) {
+              const next = JSON.parse(JSON.stringify(base.catalog)) as typeof base.catalog
+              let changed = false
+              for (const group of remotePayload) if (Object.hasOwn(next.assignments, group.book.id)) { delete next.assignments[group.book.id]; changed = true }
+              for (const page of remotePagePayload) {
+                const id = pageBookId(page.id)
+                if (Object.hasOwn(next.assignments, id)) { delete next.assignments[id]; changed = true }
+              }
+              if (changed) deletions.push({ path: 'docs/cabinets.json', kind: 'text', content: serializeCatalog(next) })
+            }
+          }
+          await getSecondaryJournal().enqueue(deletions, [...additionalRepositories.value], { gateRepository: initialRepository })
+          await updateSecondaryCounts()
+        }
         const result = await store.deleteBatch(remotePayload, remoteChapters, remotePagePayload)
         remoteSucceeded = true
         updateOfflineAfterCommit(result.parent, result.head, { deletedBooks: remoteBooks.map(book => book.id), deletedChapters: remoteChapters, deletedPages: remotePagePayload.map(page => page.id), catalog: result.catalog })
         remotePages.value = remotePages.value.filter(page => !remotePagePayload.some(item => item.id === page.id))
         if (result.catalog) catalog.latest(result.catalog)
         snapshot.value = false
+        if (additionalRepositories.value.length) {
+          try {
+            await retrySecondaryJobs()
+            if (Object.values(additionalRepositoryPendingCounts.value).some(count => count > 0)) error.value = '主仓库已删除；部分其他仓库仍有待同步或冲突，记录已保留。'
+          } catch { error.value = '主仓库已删除，但其他仓库删除未完成；记录已保留，请重试。' }
+        }
       }
       removeLocalRecords(wholeBooks.map(book => book.id), selectedChapters.map(chapterKey))
     } catch (e) {
@@ -3331,6 +3923,7 @@ async function updateFromRemoteInBackground() {
   }
 }
 onMounted(() => {
+  loadAdditionalRepositories()
   const updateStickyTop = () => { if (archiveHeader.value) editorStickyTop.value = Math.ceil(archiveHeader.value.getBoundingClientRect().height) + 10 }
   updateStickyTop()
   if (typeof ResizeObserver !== 'undefined' && archiveHeader.value) {
@@ -3411,10 +4004,26 @@ onMounted(() => {
   })()
   window.addEventListener('focus', scheduleDesktopRemoteCheck)
   window.addEventListener('scroll', handleWindowScroll, { passive: true })
+  window.addEventListener('scroll', scheduleReadingPosition, { passive: true, capture: true })
+  window.addEventListener('pagehide', saveReadingPosition)
+  window.addEventListener('wheel', enableReadingTracking, { passive: true, capture: true })
+  window.addEventListener('touchstart', enableReadingTracking, { passive: true, capture: true })
+  window.addEventListener('keydown', enableReadingTracking, true)
+  window.addEventListener('pointerdown', enableReadingTracking, true)
   ensureShelfAudioUnlocked()
   checkInitialShareHash()
 })
 onBeforeUnmount(() => {
+  saveReadingPosition()
+  stopReadingLayoutWatch?.()
+  clearTimeout(readingPositionTimer)
+  clearTimeout(readingReadyTimer)
+  window.removeEventListener('scroll', scheduleReadingPosition, true)
+  window.removeEventListener('pagehide', saveReadingPosition)
+  window.removeEventListener('wheel', enableReadingTracking, true)
+  window.removeEventListener('touchstart', enableReadingTracking, true)
+  window.removeEventListener('keydown', enableReadingTracking, true)
+  window.removeEventListener('pointerdown', enableReadingTracking, true)
   window.removeEventListener('scroll', handleWindowScroll)
   stopChapterDragScroll()
   imageRefresh++
@@ -3693,8 +4302,17 @@ async function openSearchResult(chapter: Chapter) {
         </p>
         <div v-if="shareModal.githubLink" class="share-mode-tabs" role="tablist">
           <button type="button" role="tab" :aria-selected="shareMode === 'offline'" :class="{ active: shareMode === 'offline' }" @click="shareMode = 'offline'">离线分享链接（无需登录）</button>
-          <button type="button" role="tab" :aria-selected="shareMode === 'github'" :class="{ active: shareMode === 'github' }" @click="shareMode = 'github'">GitHub 短链接</button>
+          <button type="button" role="tab" :aria-selected="shareMode === 'github'" :class="{ active: shareMode === 'github' }" @click="shareMode = 'github'; verifyShareRepository()">仓库分享链接</button>
         </div>
+        <template v-if="shareMode === 'github' && shareModal.githubLink">
+          <label for="share-repository">选择分享来源</label>
+          <select id="share-repository" v-model="shareRepository" :disabled="shareRepositoryBusy" @change="verifyShareRepository">
+            <option v-for="target in [initialRepository, ...additionalRepositories]" :key="target" :value="target">{{ parseRepository(target).providerLabel }} · {{ parseRepository(target).slug }}</option>
+          </select>
+          <p class="share-preview-hint">分享的是所选仓库上已同步的版本；私有仓库需要接收方有访问权限。</p>
+          <p v-if="shareRepositoryBusy" role="status">正在检查所选仓库…</p>
+          <p v-if="shareRepositoryError" class="feedback error" role="alert">{{ shareRepositoryError }}</p>
+        </template>
         <label v-if="shareMode === 'offline' && shareModal.summary.imageCount > 0" class="share-opt-check">
           <input v-model="shareIncludeImages" type="checkbox">
           <span>在分享链接中内嵌图片（{{ shareModal.summary.imageCount }} 张）</span>
@@ -3713,7 +4331,7 @@ async function openSearchResult(chapter: Chapter) {
           aria-label="分享链接"
           @focus="($event.target as HTMLTextAreaElement).select()"
         ></textarea>
-        <p class="share-preview-hint">将上方链接发给对方，对方在纸间（桌面端 / 网页版 / 安卓端）点「导入」并粘贴即可还原完整内容。</p>
+        <p class="share-preview-hint">将上方链接发给对方，对方可在纸间点「导入」并粘贴。非 GitHub 仓库链接目前支持新版桌面端和网页版。</p>
         <div class="archive-dialog-actions">
           <button type="button" class="archive-new" @click="shareModal = null">关闭</button>
           <button type="button" class="primary-button" :disabled="!activeShareLink.link" @click="copyActiveShareLink">{{ shareCopied ? '已复制链接 ✓' : '复制分享链接' }}</button>
@@ -3851,11 +4469,17 @@ async function openSearchResult(chapter: Chapter) {
                 <button class="text-button" type="button" :disabled="busy" @click="startDescriptionEdit">{{ selectedBook.description ? '修改简介' : '添加简介' }}</button>
               </template>
             </div>
-            <label class="move-book">所在书柜
-              <select :value="activeCabinet" :disabled="busy" @change="moveSelected">
-                <option v-for="cabinet in cabinetItems" :key="cabinet.id" :value="cabinet.id">{{ cabinet.title }}</option>
-              </select>
-            </label>
+            <div class="book-location-progress">
+              <label class="move-book">所在书柜
+                <select :value="activeCabinet" :disabled="busy" @change="moveSelected">
+                  <option v-for="cabinet in cabinetItems" :key="cabinet.id" :value="cabinet.id">{{ cabinet.title }}</option>
+                </select>
+              </label>
+              <div v-if="settings.showReadingProgress || settings.showProgressFraction" class="book-reading-progress" aria-label="本册阅读进度">
+                <span v-if="settings.showReadingProgress">阅读进度 <strong>{{ bookReadingPercent }}%</strong></span>
+                <span v-if="settings.showProgressFraction">已读 {{ bookReadCount }}/{{ chapters.length }}</span>
+              </div>
+            </div>
             <div class="reference-book-bottom">
               <button class="reference-outline-button" type="button" @click="openCabinet(activeCabinet)">← 返回书架</button>
               <button class="reference-outline-button" type="button" :disabled="busy" title="生成整本笔记本的分享链接" @click="openShareBook(selectedBook)">分享整本</button>
@@ -3890,7 +4514,9 @@ async function openSearchResult(chapter: Chapter) {
               <button class="delete-button" type="button" :disabled="busy || !deleteChapterIds.length" @click="deleteManaged([], filteredChapters.filter(chapter => deleteChapterIds.includes(chapter.id)))">删除所选章节（{{ deleteChapterIds.length }}）</button>
             </details>
             <ChapterOrderList :chapters="chapters" :filtered="filteredChapters" :selected-id="selectedChapter?.id"
-              :disabled="busy || writing" :searching="!!query.trim()" @open="openChapter" @reorder="reorderChapters" @rename="beginChapterRename" />
+              :disabled="busy || writing" :searching="!!query.trim()" :reading-states="chapterReadingStates"
+              :show-reading-progress="settings.showReadingProgress" :show-progress-fraction="settings.showProgressFraction"
+              @open="openChapter" @reorder="reorderChapters" @rename="beginChapterRename" @toggle-read="toggleChapterRead" />
             <p v-if="!filteredChapters.length" class="empty">{{ query ? '本册没有匹配的章节。' : '还没有章节。点「添加章节」写下第一页。' }}</p>
             </div>
         </div>
@@ -3977,6 +4603,11 @@ async function openSearchResult(chapter: Chapter) {
           </div>
           <span v-else class="paper-readonly-pill">只读文件 · 不支持编辑</span>
         </div>
+      </div>
+      <div v-if="resumeReadingAnchor" class="reading-resume" role="status">
+        <span>继续上次的阅读位置？</span>
+        <button type="button" @click="resumeReading">继续阅读</button>
+        <button type="button" @click="dismissReadingResume">从头阅读</button>
       </div>
       <div v-if="unresolvedLocalImageCount > 0" class="missing-images-banner" role="status">
         <span>检测到 {{ unresolvedLocalImageCount }} 处本地图片尚未随文件导入：</span>
@@ -4099,6 +4730,23 @@ async function openSearchResult(chapter: Chapter) {
           <button class="text-button" :disabled="busy" @click="changingRepository = true; repositoryInput = repository; tokenInput = ''">切换仓库</button>
           <button class="text-button" :disabled="busy" @click="disconnect">断开连接</button>
         </template>
+        <MultiRepositorySettings
+          v-if="initialRepository"
+          :workspace-repository="initialRepository"
+          :disabled="busy || writing || !connected"
+          :pending-counts="additionalRepositoryPendingCounts"
+          :pending-count-for="pendingCountFor"
+          :read-target-credential="readTargetCredential"
+          :save-credential="saveCredential"
+          :clear-target-credential="clearTargetCredential"
+          @change="handleAdditionalRepositoriesChange"
+        />
+        <p v-if="additionalRepositoriesError" class="feedback error" role="alert">{{ additionalRepositoriesError }}</p>
+        <p v-if="unconfirmedMirrorCount" class="feedback">有 {{ unconfirmedMirrorCount }} 项主仓库结果尚未确认。<button type="button" class="text-button" :disabled="busy || writing" @click="discardUnconfirmedMirrorSnapshots">检查并清除未确认快照</button></p>
+        <ul v-if="Object.keys(additionalRepositoryResults).length" aria-label="各仓库同步结果">
+          <li v-for="target in additionalRepositories.filter(item => additionalRepositoryResults[item])" :key="target">{{ parseRepository(target).providerLabel }} · {{ parseRepository(target).slug }}：{{ additionalRepositoryResults[target] }}</li>
+        </ul>
+        <button v-if="additionalRepositories.length" type="button" class="text-button" :disabled="busy || writing || !connected" @click="syncSecondaryOnly">检查并重试其他仓库</button>
         <button v-if="initialRepository && hasLegacyWorkspace" type="button" class="text-button" :disabled="busy" @click="importOlderWorkspace">导入旧版本地数据</button>
         <button v-if="hasLegacyWorkspace" type="button" class="text-button" :disabled="busy" @click="exportOlderWorkspace">导出旧版本地数据</button>
         <button v-if="initialRepository && hasUnboundWorkspace" type="button" class="text-button" :disabled="busy" @click="importUnboundWorkspace">导入未关联的本机笔记</button>
@@ -4116,6 +4764,13 @@ async function openSearchResult(chapter: Chapter) {
 <style scoped src="./batch.css"></style>
 <style scoped src="./reference-chapters.css"></style>
 <style scoped>
+.book-location-progress { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.book-location-progress .move-book { min-width: 0; }
+.book-reading-progress { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; color: var(--muted, #666); font-size: 12px; white-space: nowrap; }
+.book-reading-progress strong { color: var(--ink, #111); font: 700 16px ui-monospace, monospace; }
+.reading-resume { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; padding: 9px 12px; border: 1px solid var(--line, #111); border-radius: 7px; background: var(--panel, #fff); color: var(--ink, #111); font-size: 13px; }
+.reading-resume button { padding: 4px 9px; border: 1px solid var(--line, #111); border-radius: 5px; background: var(--panel, #fff); color: var(--ink, #111); cursor: pointer; }
+.reading-resume button:hover { background: var(--ink, #111); color: var(--panel, #fff); }
 .writing-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .writing-nav-links { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
 .link-history-back { color: var(--red, #6e4726) !important; font-weight: 600; }

@@ -6,7 +6,7 @@
  *    plus direct GitHub `blob`/`tree` URLs inside `docs/`.
  */
 import { zlibSync, unzlibSync } from 'fflate'
-import { normalizeRepository } from './repository'
+import { normalizeRepository, parseRepository } from './repository'
 
 export type ShareScope = 'cabinet' | 'book' | 'chapter' | 'page'
 
@@ -61,6 +61,7 @@ export interface GitHubShareRef {
   id: string
   chapterId?: string
   title?: string
+  ext?: 'md' | 'txt'
 }
 
 export type ParsedShareInput =
@@ -79,6 +80,7 @@ export interface ShareSummary {
 
 export const SHARE_URI_PREFIX = 'paper-share://v1/'
 export const SHARE_GH_PREFIX = 'paper-share://gh/v1?'
+export const SHARE_REPO_PREFIX = 'paper-share://repo/v1?'
 /** Hard memory caps for self-contained offline share links to prevent UI freezes or clipboard bloat. */
 export const MAX_OFFLINE_RAW_BYTES = 512 * 1024
 export const MAX_OFFLINE_SINGLE_IMAGE_BYTES = 180 * 1024
@@ -280,7 +282,15 @@ export function encodeGitHubShareLink(ref: Omit<GitHubShareRef, 'kind'>): string
   params.set('id', ref.id)
   if (ref.chapterId) params.set('chapter', ref.chapterId)
   if (ref.title) params.set('title', ref.title.slice(0, 80))
+  if (ref.ext === 'txt') params.set('ext', 'txt')
   return `${SHARE_GH_PREFIX}${params.toString()}`
+}
+
+/** Preserve legacy GitHub links while identifying non-GitHub sources explicitly. */
+export function encodeRepositoryShareLink(ref: Omit<GitHubShareRef, 'kind'>): string {
+  const parsed = parseRepository(ref.repo)
+  const legacy = encodeGitHubShareLink({ ...ref, repo: parsed.canonical })
+  return parsed.provider === 'github' ? legacy : SHARE_REPO_PREFIX + legacy.slice(SHARE_GH_PREFIX.length)
 }
 
 /** Decode any pasted share text (`paper-share://v1/...`, web `#paper-share=v1:...`, `paper-share://gh/v1?...`, or GitHub URL). */
@@ -315,6 +325,8 @@ export function decodeShareInput(rawInput: string): ParsedShareInput {
   // 2. GitHub short share URI: `paper-share://gh/v1?repo=...&scope=...&id=...`
   const ghShareMatch = /paper-share:\/\/gh\/v1\?([^\s]+)/.exec(trimmed)
     || /#paper-share=gh:([^\s]+)/.exec(trimmed)
+    || /paper-share:\/\/repo\/v1\?([^\s]+)/.exec(trimmed)
+    || /#paper-share=repo:([^\s]+)/.exec(trimmed)
   if (ghShareMatch) {
     const params = new URLSearchParams(ghShareMatch[1])
     const rawRepo = params.get('repo') || ''
@@ -322,6 +334,8 @@ export function decodeShareInput(rawInput: string): ParsedShareInput {
     const id = (params.get('id') || '').trim()
     const chapterId = (params.get('chapter') || '').trim() || undefined
     const title = (params.get('title') || '').trim() || undefined
+    const rawExt = params.get('ext')
+    if (rawExt && rawExt !== 'md' && rawExt !== 'txt') throw new Error('分享链接中的文件格式不受支持。')
     if (!rawRepo || !scope || !VALID_SCOPES.has(scope) || !id) {
       throw new Error('GitHub 分享链接缺少必要参数。')
     }
@@ -331,7 +345,8 @@ export function decodeShareInput(rawInput: string): ParsedShareInput {
       scope,
       id,
       ...(chapterId ? { chapterId } : {}),
-      ...(title ? { title } : {})
+      ...(title ? { title } : {}),
+      ...(rawExt === 'txt' ? { ext: 'txt' as const } : {})
     }
   }
 

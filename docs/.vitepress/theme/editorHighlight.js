@@ -9,6 +9,7 @@ import { css } from '@codemirror/lang-css'
 import { html } from '@codemirror/lang-html'
 import { HighlightStyle } from '@codemirror/language'
 import { tags } from '@lezer/highlight'
+import { matchCjkQuotedEmphasis } from './cjkQuotedEmphasis.js'
 
 const languages = {
   js: javascript().language, javascript: javascript().language, jsx: javascript({ jsx: true }).language,
@@ -21,6 +22,24 @@ const languages = {
 
 export const markdownEditorLanguage = markdown({
   base: markdownLanguage,
+  extensions: [{
+    parseInline: [{
+      name: 'PaperCjkQuotedEmphasis', before: 'Emphasis',
+      parse(cx, next, pos) {
+        if (next !== 42 && next !== 95) return -1
+        const match = matchCjkQuotedEmphasis(cx.text, pos - cx.offset)
+        if (!match) return -1
+        const from = pos, to = cx.offset + match.to
+        const contentFrom = cx.offset + match.contentFrom, contentTo = cx.offset + match.contentTo
+        const children = [
+          cx.elt('EmphasisMark', from, contentFrom),
+          ...cx.parser.parseInline(cx.slice(contentFrom, contentTo), contentFrom),
+          cx.elt('EmphasisMark', contentTo, to)
+        ]
+        return cx.addElement(cx.elt(match.size === 2 ? 'StrongEmphasis' : 'Emphasis', from, to, children))
+      }
+    }]
+  }],
   codeLanguages: info => languages[info.toLowerCase().trim().split(/\s+/)[0]] || null
 })
 

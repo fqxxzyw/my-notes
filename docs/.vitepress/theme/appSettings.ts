@@ -6,6 +6,8 @@ export interface AppSettings {
   showLineNumbers: boolean
   editorFontSize: number
   toolbarCollapsed: boolean
+  showReadingProgress: boolean
+  showProgressFraction: boolean
 }
 
 export const settingsStorageKey = 'paper-notes-settings'
@@ -14,7 +16,9 @@ export const defaultAppSettings: AppSettings = {
   soundEnabled: true,
   showLineNumbers: true,
   editorFontSize: 15,
-  toolbarCollapsed: false
+  toolbarCollapsed: false,
+  showReadingProgress: true,
+  showProgressFraction: true
 }
 
 const listeners = new Set<(settings: AppSettings) => void>()
@@ -39,7 +43,9 @@ function readStoredSettings(): AppSettings {
       soundEnabled: isSoundEnabled(),
       showLineNumbers: typeof parsed.showLineNumbers === 'boolean' ? parsed.showLineNumbers : base.showLineNumbers,
       editorFontSize: clampFontSize(parsed.editorFontSize),
-      toolbarCollapsed: typeof parsed.toolbarCollapsed === 'boolean' ? parsed.toolbarCollapsed : base.toolbarCollapsed
+      toolbarCollapsed: typeof parsed.toolbarCollapsed === 'boolean' ? parsed.toolbarCollapsed : base.toolbarCollapsed,
+      showReadingProgress: typeof parsed.showReadingProgress === 'boolean' ? parsed.showReadingProgress : base.showReadingProgress,
+      showProgressFraction: typeof parsed.showProgressFraction === 'boolean' ? parsed.showProgressFraction : base.showProgressFraction
     }
   } catch {
     return base
@@ -81,7 +87,9 @@ export function updateAppSettings(patch: Partial<AppSettings>): AppSettings {
     soundEnabled: typeof patch.soundEnabled === 'boolean' ? patch.soundEnabled : currentSettings.soundEnabled,
     showLineNumbers: typeof patch.showLineNumbers === 'boolean' ? patch.showLineNumbers : currentSettings.showLineNumbers,
     editorFontSize: patch.editorFontSize !== undefined ? clampFontSize(patch.editorFontSize) : currentSettings.editorFontSize,
-    toolbarCollapsed: typeof patch.toolbarCollapsed === 'boolean' ? patch.toolbarCollapsed : currentSettings.toolbarCollapsed
+    toolbarCollapsed: typeof patch.toolbarCollapsed === 'boolean' ? patch.toolbarCollapsed : currentSettings.toolbarCollapsed,
+    showReadingProgress: typeof patch.showReadingProgress === 'boolean' ? patch.showReadingProgress : currentSettings.showReadingProgress,
+    showProgressFraction: typeof patch.showProgressFraction === 'boolean' ? patch.showProgressFraction : currentSettings.showProgressFraction
   }
   currentSettings = next
   if (typeof patch.soundEnabled === 'boolean' && patch.soundEnabled !== isSoundEnabled()) {
@@ -92,7 +100,9 @@ export function updateAppSettings(patch: Partial<AppSettings>): AppSettings {
       window.localStorage.setItem(settingsStorageKey, JSON.stringify({
         showLineNumbers: next.showLineNumbers,
         editorFontSize: next.editorFontSize,
-        toolbarCollapsed: next.toolbarCollapsed
+        toolbarCollapsed: next.toolbarCollapsed,
+        showReadingProgress: next.showReadingProgress,
+        showProgressFraction: next.showProgressFraction
       }))
     } catch { /* ignore storage errors */ }
   }

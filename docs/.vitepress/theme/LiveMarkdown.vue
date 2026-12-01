@@ -51,6 +51,7 @@ let typewriterFrame = 0
 let imageRevision = 0
 let themeRevision = 0
 let themeObserver: MutationObserver | undefined
+let contentSizeObserver: ResizeObserver | undefined
 let pointerSelecting = false
 let keyboardSelecting = false
 let rawTableBlockFrom: number | null = null
@@ -97,6 +98,9 @@ function beginPointerSelection(event: PointerEvent) {
 function endPointerSelection() {
   if (!pointerSelecting) return
   pointerSelecting = false
+  // Revealing Markdown delimiters while the pointer is still dragging can
+  // reflow the line under it and make the selection land on a different row.
+  if (view && !composing) view.dispatch({ effects: refreshVisual.of(null) })
   reportSelection()
 }
 function selectionKeydown(event: KeyboardEvent) {
@@ -557,6 +561,7 @@ class TableBlockWidget extends WidgetType {
 }
 
 class RenderedBlock extends WidgetType {
+  private disposePointer?: () => void
   constructor(private readonly block: MarkdownBlock, private readonly imageVersion: number) { super() }
   eq(other: RenderedBlock) { return this.block.from === other.block.from && this.block.to === other.block.to && this.block.html === other.block.html && this.imageVersion === other.imageVersion }
   toDOM(editor: EditorView) {
@@ -565,38 +570,52 @@ class RenderedBlock extends WidgetType {
     element.innerHTML = this.block.html
     applyImageUrls(element, props.imageUrls)
     element.title = '点击此处编辑 Markdown'
-    element.addEventListener('click', event => event.preventDefault())
+    const isDetailsSummary = (target: EventTarget | null) => target instanceof Element && !!target.closest('details.paper-details > summary')
+    // A summary must keep its native click behaviour. Other clicks switch the
+    // rendered block back to editable Markdown without following links.
+    element.addEventListener('click', event => { if (!isDetailsSummary(event.target)) event.preventDefault() })
     element.addEventListener('pointerdown', event => {
-      if (event.button !== 0) return
-      event.preventDefault()
+      if (isDetailsSummary(event.target)) { event.stopPropagation(); return }
+      if (event.button !== 0 || editor.state.readOnly) return
       event.stopPropagation()
-      let prefix = ''
-      try {
-        const doc = element.ownerDocument as Document & { caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null; caretRangeFromPoint?: (x: number, y: number) => Range | null }
-        const caret = doc.caretPositionFromPoint?.(event.clientX, event.clientY)
-        const existing = caret ? null : doc.caretRangeFromPoint?.(event.clientX, event.clientY)
-        const node = caret?.offsetNode || existing?.startContainer
-        const offset = caret?.offset ?? existing?.startOffset
-        if (node && offset !== undefined && element.contains(node)) {
+      const positionAt = (x: number, y: number): number | null => {
+        try {
+          const doc = element.ownerDocument as Document & { caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null; caretRangeFromPoint?: (x: number, y: number) => Range | null }
+          const caret = doc.caretPositionFromPoint?.(x, y)
+          const existing = caret ? null : doc.caretRangeFromPoint?.(x, y)
+          const node = caret?.offsetNode || existing?.startContainer
+          const offset = caret?.offset ?? existing?.startOffset
+          if (!node || offset === undefined || !element.contains(node)) return null
           const range = doc.createRange()
           range.selectNodeContents(element)
           range.setEnd(node, offset)
-          prefix = range.toString()
-        }
-      } catch { /* Focusing the start remains safe if the browser has no caret API. */ }
-      const position = this.block.from + sourceOffsetForText(this.block.source, prefix)
-      const originalTop = element.getBoundingClientRect().top
-      editor.dispatch({ selection: EditorSelection.cursor(position) })
-      editor.focus()
-      requestAnimationFrame(() => requestAnimationFrame(() => {
-        if (editor.dom.isConnected) {
-          const coords = editor.coordsAtPos(this.block.from)
-          if (coords) window.scrollBy(0, coords.top - originalTop)
-        }
-      }))
+          return this.block.from + sourceOffsetForText(this.block.source, range.toString())
+        } catch { return null }
+      }
+      const anchor = positionAt(event.clientX, event.clientY) ?? this.block.from
+      // Keep the rendered DOM in place until the drag ends. Replacing it on
+      // pointerdown destroys the browser's selection target halfway through.
+      const finish = (end: PointerEvent) => {
+        if (end.pointerId !== event.pointerId) return
+        this.disposePointer?.()
+        if (end.type === 'pointercancel' || !editor.dom.isConnected || editor.state.doc.sliceString(this.block.from, this.block.to) !== this.block.source) return
+        const bounds = element.getBoundingClientRect()
+        const head = positionAt(end.clientX, end.clientY) ?? (end.clientY < bounds.top ? this.block.from : end.clientY > bounds.bottom ? this.block.to : anchor)
+        editor.dispatch({ selection: { anchor, head } })
+        editor.focus()
+      }
+      this.disposePointer?.()
+      this.disposePointer = () => {
+        window.removeEventListener('pointerup', finish, true)
+        window.removeEventListener('pointercancel', finish, true)
+        this.disposePointer = undefined
+      }
+      window.addEventListener('pointerup', finish, true)
+      window.addEventListener('pointercancel', finish, true)
     })
     return element
   }
+  destroy() { this.disposePointer?.() }
   ignoreEvent() { return true }
 }
 
@@ -804,7 +823,7 @@ function renderedDecorations(state: EditorState): DecorationSet {
     const selection = state.selection.ranges
     // Only reveal raw Markdown markers for a collapsed caret; drag-selecting text
     // must keep rendered prose intact instead of expanding back into raw syntax.
-    const caretSelections = selection.filter(range => range.from === range.to)
+    const caretSelections = pointerSelecting ? [] : selection.filter(range => range.from === range.to)
     const text = state.doc.toString()
     if (/\r(?!\n)/.test(text)) return Decoration.none
     const blocks = markdownBlocks(text)
@@ -1080,6 +1099,14 @@ onMounted(() => {
   if (!host.value) return
   try { view = new EditorView({ state: stateFor(props.modelValue), parent: host.value }) }
   catch { useFallback() }
+  // Images, diagrams and other widgets can finish rendering after CM's first
+  // layout pass. Remeasure when their content changes height so hit testing
+  // and the visible selection use the same line geometry.
+  if (view && typeof ResizeObserver !== 'undefined') {
+    const editor = view
+    contentSizeObserver = new ResizeObserver(() => { if (view === editor && editor.dom.isConnected) editor.requestMeasure() })
+    contentSizeObserver.observe(editor.contentDOM)
+  }
   if (typeof MutationObserver !== 'undefined') {
     themeObserver = new MutationObserver(() => {
       themeRevision++
@@ -1097,6 +1124,7 @@ onBeforeUnmount(() => {
   cancelAnimationFrame(selectionFrame)
   cancelAnimationFrame(typewriterFrame)
   themeObserver?.disconnect()
+  contentSizeObserver?.disconnect()
   window.removeEventListener('scroll', reportSelection, true)
   window.removeEventListener('resize', reportSelection)
   window.removeEventListener('pointerup', endPointerSelection)
@@ -1153,7 +1181,9 @@ function replace(from: number, to: number, insert: string, selectionStart: numbe
     return
   }
   if (!view) return
-  view.dispatch({ changes: { from, to, insert }, selection: { anchor: selectionStart, head: selectionEnd }, scrollIntoView: true, ...(isolated ? { annotations: isolateHistory.of('full') } : {}) })
+  // The selected text is already in view. Asking CodeMirror to reveal it again
+  // scrolls the page (sometimes to the beginning) after toolbar operations.
+  view.dispatch({ changes: { from, to, insert }, selection: { anchor: selectionStart, head: selectionEnd }, ...(isolated ? { annotations: isolateHistory.of('full') } : {}) })
   view.focus()
 }
 function selectRange(from: number, to: number) {
@@ -1226,7 +1256,59 @@ function focusHeading(offset: number) {
   }))
 }
 function canReorganize() { return !!view && !props.readonly }
-defineExpose({ currentText, selectionRange, replace, selectRange, focusHeading, canReorganize, insertImageFiles })
+type ReadingAnchor = { offset: number; viewportTop: number }
+
+// Identify the first unobscured visible source position without moving the
+// selection. Split view scrolls its own pane; ordinary editing uses the page.
+function captureReadingAnchor(): ReadingAnchor | null {
+  const current = view
+  if (!current) return null
+  const pane = current.dom.closest<HTMLElement>('.split-pane-scroll')
+  const bounds = current.contentDOM.getBoundingClientRect()
+  const paneBounds = pane?.getBoundingClientRect()
+  const top = Math.max(bounds.top + 2, visibleEditorTop(), paneBounds ? paneBounds.top + 2 : 0)
+  const bottom = Math.min(bounds.bottom, window.innerHeight, paneBounds?.bottom ?? Infinity)
+  if (top >= bottom || bounds.right <= bounds.left) return null
+  const x = Math.min(bounds.right - 1, Math.max(bounds.left + 2, bounds.left + 18))
+  const pos = current.posAtCoords({ x, y: top })
+  if (pos === null) return null
+  const coords = current.coordsAtPos(pos)
+  return { offset: pos, viewportTop: coords?.top ?? top }
+}
+
+function restoreReadingAnchor(anchor: ReadingAnchor) {
+  const current = view
+  if (!current || !Number.isFinite(anchor.offset) || !Number.isFinite(anchor.viewportTop)) return
+  const pos = Math.max(0, Math.min(current.state.doc.length, Math.trunc(anchor.offset)))
+  const pane = current.dom.closest<HTMLElement>('.split-pane-scroll')
+  const align = () => {
+    if (view !== current || !current.dom.isConnected) return
+    const top = current.coordsAtPos(pos)?.top ?? current.documentTop + current.lineBlockAt(pos).top
+    const delta = top - anchor.viewportTop
+    if (Math.abs(delta) < 1) return
+    if (pane) pane.scrollTop += delta
+    else window.scrollBy(0, delta)
+  }
+  // First reach virtualized content using CM's estimated line location, then
+  // refine against its measured position once the browser has laid it out.
+  align()
+  requestAnimationFrame(() => requestAnimationFrame(align))
+}
+function visibleReadingEnd(): { offset: number; reachedEnd: boolean } | null {
+  const current = view
+  if (!current) return null
+  const pane = current.dom.closest<HTMLElement>('.split-pane-scroll')
+  const bounds = current.contentDOM.getBoundingClientRect()
+  const paneBounds = pane?.getBoundingClientRect()
+  const top = Math.max(bounds.top, visibleEditorTop(), paneBounds?.top ?? 0)
+  const bottom = Math.min(bounds.bottom, window.innerHeight, paneBounds?.bottom ?? Infinity)
+  if (bottom <= top || bounds.right <= bounds.left) return null
+  const x = Math.min(bounds.right - 1, bounds.left + 18)
+  const offset = current.posAtCoords({ x, y: Math.max(top, bottom - 2) })
+  const reachedEnd = bounds.bottom <= Math.min(window.innerHeight, paneBounds?.bottom ?? Infinity) + 1
+  return offset === null && !reachedEnd ? null : { offset: offset ?? current.state.doc.length, reachedEnd }
+}
+defineExpose({ currentText, selectionRange, replace, selectRange, focusHeading, canReorganize, insertImageFiles, captureReadingAnchor, restoreReadingAnchor, visibleReadingEnd })
 </script>
 
 <template>

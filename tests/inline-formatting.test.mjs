@@ -42,7 +42,14 @@ test('partially unbolding plain text retains formatting on either side', () => {
   assert.equal(result.source, '**one** two **three**')
   assert.equal(result.source.slice(result.start, result.end), 'two')
   const nested = '**one *two* three**'
-  assert.equal(toggleInlineFormat(nested, 2, 5, 'bold'), null)
+  const first = apply(nested, 2, 5, 'bold')
+  assert.equal(first.source, 'one ***two* three**')
+  assert.match(tree(first.source), /StrongEmphasis\(EmphasisMark,Emphasis/)
+  const inner = apply(nested, 7, 10, 'bold')
+  assert.equal(inner.source, '**one** *two* **three**')
+  assert.equal(inner.source.slice(inner.start, inner.end), 'two')
+  // A partial cut through an inner italic span remains protected.
+  assert.equal(toggleInlineFormat(nested, 7, 9, 'bold'), null)
 })
 
 test('selecting mixed strong and plain text creates one valid strong span', () => {
@@ -72,13 +79,91 @@ test('multiline content and empty/whitespace selections never lose bytes', () =>
   assert.equal(apply('甲', 1, 1, 'bold').source, '甲**文字**')
 })
 
-test('never strips partially selected markup or treats stars in code as strong delimiters', () => {
+test('merges partial strong spans safely and protects code blocks', () => {
   const source = '开始 **bold** 结束'
-  assert.equal(toggleInlineFormat(source, 0, 7, 'bold'), null)
+  const partial = apply(source, 0, 7, 'bold')
+  assert.equal(partial.source, '**开始 bold** 结束')
+  assert.equal(partial.source.slice(partial.start, partial.end), '开始 bo')
+  assert.match(tree(partial.source), /StrongEmphasis/)
   const fenced = '```python\n**foo**\n```'
   const start = fenced.indexOf('**foo**')
   assert.equal(toggleInlineFormat(fenced, start, start + 7, 'bold'), null)
-  assert.equal(toggleInlineFormat('第一段\n\n第二段', 0, 8, 'bold'), null)
+  const paragraphs = '第一段\n\n第二段'
+  const formatted = apply(paragraphs, 0, paragraphs.length, 'bold')
+  assert.equal(formatted.source, '**第一段**\n\n**第二段**')
+  assert.equal(apply(formatted.source, formatted.start, formatted.end, 'bold').source, paragraphs)
+})
+
+test('formatting across list and quote lines preserves prefixes, links and untouched code', () => {
+  const source = '> 一 [链接](https://example.com)\n> 二 `code`\n\n- 三\n- 四'
+  const result = apply(source, 0, source.length, 'bold')
+  assert.equal(result.source, '> **一 [链接](https://example.com)**\n> **二 `code`**\n\n- **三**\n- **四**')
+  assert.match(tree(result.source), /Link\(/)
+  assert.match(tree(result.source), /InlineCode\(/)
+  assert.equal(apply(result.source, result.start, result.end, 'bold').source, source)
+})
+
+test('formatting a nested quote, list and table preserves structure and unselected content', () => {
+  const source = '> 引言 **强调**\n> - 列表一 📝\n> - 列表二\n\n| 列 | 值 |\n| --- | --- |\n| 甲 | 乙 |\n\n结尾'
+  const formatted = apply(source, 0, source.length, 'bold')
+  assert.equal(formatted.source, '> **引言 强调**\n> - **列表一 📝**\n> - **列表二**\n\n| **列** | **值** |\n| --- | --- |\n| **甲** | **乙** |\n\n**结尾**')
+  const parsed = tree(formatted.source)
+  assert.match(parsed, /Blockquote/)
+  assert.match(parsed, /BulletList/)
+  assert.match(parsed, /Table/)
+})
+
+test('partial link and inline-code syntax never changes URLs, delimiters or unselected text', () => {
+  const link = '[链接](https://example.com) 后面'
+  assert.equal(toggleInlineFormat(link, 1, 12, 'bold'), null)
+  const label = apply(link, 1, 3, 'bold')
+  assert.equal(label.source, '[**链接**](https://example.com) 后面')
+  const code = '前 `x_y` 后'
+  assert.equal(toggleInlineFormat(code, 0, 5, 'bold'), null)
+  const all = apply(code, 0, code.length, 'bold')
+  assert.equal(all.source, '**前 `x_y` 后**')
+})
+
+test('CJK, quotes and emoji in a nested quote can be toggled without damaging neighbours', () => {
+  const source = '> 前面 📝 把**"什么代码放在哪里"**一次性理清。'
+  const start = source.indexOf('"'), end = source.lastIndexOf('"') + 1
+  const result = apply(source, start, end, 'bold')
+  assert.equal(result.source, '> 前面 📝 把"什么代码放在哪里"一次性理清。')
+  assert.equal(result.source.slice(result.start, result.end), '"什么代码放在哪里"')
+})
+
+test('multi-paragraph changes form one undoable edit without affecting surrounding content', () => {
+  const source = '保留\n\n第一段\n\n第二段\n\n末尾'
+  const start = source.indexOf('第一段'), end = source.indexOf('\n\n末尾')
+  const change = toggleInlineFormat(source, start, end, 'bold')
+  assert.ok(change)
+  let state = EditorState.create({ doc: source, extensions: [history(), markdownEditorLanguage] })
+  state = state.update({ changes: { from: change.from, to: change.to, insert: change.text }, selection: { anchor: change.selectionStart, head: change.selectionEnd }, annotations: isolateHistory.of('full') }).state
+  assert.equal(state.doc.toString(), '保留\n\n**第一段**\n\n**第二段**\n\n末尾')
+  const target = { state, dispatch: transaction => { target.state = transaction.state } }
+  assert.equal(undo(target), true)
+  assert.equal(target.state.doc.toString(), source)
+})
+
+test('cross-paragraph partial bold removal preserves unselected nested links and code', () => {
+  const source = '> **粗体中包含 *斜体* 与 `代码`**。\n\n- **列表中的 [链接](https://example.com) 和 `代码`**'
+  const start = source.indexOf('粗体'), end = source.indexOf('列表中的') + '列表中的'.length
+  const result = apply(source, start, end, 'bold')
+  assert.match(result.source, /- 列表中的 \*\*\[链接\]\(https:\/\/example.com\) 和 `代码`\*\*$/)
+  assert.match(tree(result.source), /StrongEmphasis\(EmphasisMark,Link/)
+  const other = '**前面 *斜体* 和 `代码` 后面**'
+  const suffixStart = other.indexOf('后面')
+  const suffix = apply(other, suffixStart, other.length, 'bold')
+  assert.equal(suffix.source, '**前面 *斜体* 和 `代码`** 后面')
+})
+
+test('cross-block partial italic and strike removal retains the unselected style', () => {
+  for (const [kind, marker] of [['bold', '**'], ['italic', '*'], ['strike', '~~']]) {
+    const source = `> 前言\n\n- ${marker}列表中的 [链接](https://example.com) 和 \`代码\`${marker}`
+    const start = source.indexOf('前言'), end = source.indexOf('列表中的') + '列表中的'.length
+    const result = apply(source, start, end, kind)
+    assert.ok(result.source.includes(`- 列表中的 ${marker}[链接](https://example.com) 和 \`代码\`${marker}`), `${kind} must keep style on unselected link and code`)
+  }
 })
 
 test('format and unformat text near the end of a long note without changing earlier content', () => {

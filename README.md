@@ -1,36 +1,57 @@
+<div align="center">
+
+<img src="docs/images/logo.png" width="84" height="84" alt="纸间图标" />
+
 # 纸间
 
-一款以书柜和立体书架整理 Markdown 的跨端笔记软件，支持 **Windows 桌面版**、**Android 客户端** 与 **浏览器网页版**。可以先离线在本机写作，再连接自己的 GitHub 仓库实现多端同步与离线恢复。
+**以书柜与立体书架整理 Markdown 的跨端笔记软件**
 
-[使用指南](docs/guide.md) · [下载 Windows 安装版](https://github.com/fqxxzyw/my-notes/releases/latest/download/paper-notes-setup-windows-x64.exe) · [下载 Windows 单文件版](https://github.com/fqxxzyw/my-notes/releases/latest/download/paper-notes-windows-x64.exe) · [下载 Windows 便携版 ZIP](https://github.com/fqxxzyw/my-notes/releases/latest/download/paper-notes-portable-windows-x64.zip) · [下载 Android APK（v1.0.7）](https://github.com/fqxxzyw/my-notes/releases/download/v1.0.7/paper-notes-android.apk)
+支持 **Windows 桌面版**、**Android 客户端** 与 **浏览器网页版**。<br />
+先离线在本机流畅写作，再按需连接 GitHub / Gitee / GitLab / GitCode 仓库实现多端同步与离线恢复。
 
-## v1.0.8 更新
+[使用指南](docs/guide.md) · [核心功能](#核心功能) · [界面预览](#界面预览) · [快速下载](#快速下载) · [本地开发](#本地开发)
 
-本次更新 Windows 桌面版的阅读和 Markdown 编辑体验；Android 客户端请继续使用上方的 v1.0.7。
+</div>
 
-- **多仓库同步与分享**：同一主工作区可绑定多个 GitHub、Gitee、GitLab 或 GitCode 仓库。首次同步会检查并备份主仓库已有笔记；后续更改按仓库分别记录与重试，目标出现不同内容时会提示冲突，不会强制覆盖。仓库分享链接可选择具体来源，接收方需要拥有所选仓库的访问权限；非 GitHub 链接需要新版桌面端或网页版导入。
-- **阅读进度**：章节卡片以主题色显示进度，可手动标记已读或取消；笔记本展示整体百分比和已读章节数，显示项可在设置中分别开关。阅读进度和已读状态保存在当前设备，不随仓库同步。PDF 等内嵌文档可手动标记已读。
-- **继续阅读**：切换阅读、所见即写、源代码或双栏模式时保留正文位置；重新打开章节时可选择继续上次阅读或从头阅读。
-- **Markdown 嵌套与编辑**：改善引用、列表、表格、链接、代码和折叠详情中的嵌套渲染，修复中文与引号相邻时部分加粗不显示的问题。常见格式支持跨段落和嵌套选区操作，同时保留单步撤销；遇到无法安全修改的选区时会提示并保留原文。
-- **选区与滚动**：修复长文中鼠标选区与文字位置不一致，以及对选中文字使用格式工具时页面跳回顶部的问题。
+---
 
-多仓库同步的待发送记录保存在本机；请勿在同步完成前清除程序数据。主仓库提交中断时，可在同步设置中检查并清除尚未确认的同步快照，再核对主仓库和草稿后重新同步。为保护并发新增的章节，主仓库为 Gitee、GitLab 或 GitCode，或绑定了这些平台作为目标时，暂不支持删除已同步的整本笔记本；单篇章节和书页可按版本核对后删除。
+## 快速下载
+
+| 平台 | 版本类型 | 下载链接 | 说明 |
+| --- | --- | --- | --- |
+| **Windows (x64)** | 安装版 | [下载 Windows 安装版 (.exe)](https://github.com/fqxxzyw/my-notes/releases/latest/download/paper-notes-setup-windows-x64.exe) | 标准安装向导，自动创建快捷方式 |
+| **Windows (x64)** | 单文件版 | [下载 Windows 单文件版 (.exe)](https://github.com/fqxxzyw/my-notes/releases/latest/download/paper-notes-windows-x64.exe) | 双击即用，数据存放在 `%LOCALAPPDATA%\PaperNotes` |
+| **Windows (x64)** | 绿色便携版 | [下载 Windows 便携版 (.zip)](https://github.com/fqxxzyw/my-notes/releases/latest/download/paper-notes-portable-windows-x64.zip) | 完整解压即用，数据随同目录 `纸间数据` 迁移 |
+| **Android 8.0+** | 原生客户端 | [下载 Android APK](https://github.com/fqxxzyw/my-notes/releases/download/v1.0.7/paper-notes-android.apk) | Kotlin + Jetpack Compose 原生客户端 |
+| **使用文档** | 配置与同步 | [查看完整使用指南](docs/guide.md) | 令牌配置、多仓库同步、导入与迁移说明 |
+
+---
 
 ## 界面预览
 
-以下为程序实际界面截图，笔记内容为演示数据。
+以下为程序实际界面截图（内置多套护眼与暗黑主题，支持自由调配自定义色盘，笔记内容为演示数据）。
 
-**书柜首页**
+### 书柜首页 · 淡蓝护眼主题
 
-![纸间书柜首页](docs/images/home.png)
+![纸间书柜首页（淡蓝护眼）](docs/images/home.png)
 
-**立体书架**
+### 立体书架 · 浅绿护眼主题
 
-![纸间立体书架](docs/images/bookshelf.png)
+![纸间立体书架（浅绿护眼）](docs/images/bookshelf.png)
 
-**Markdown 编辑**
+### 阅读与编辑 · 浅黄阅读主题
 
-![纸间 Markdown 编辑器](docs/images/editor.png)
+![纸间阅读与编辑（浅黄阅读）](docs/images/editor.png)
+
+### 立体书架 · 深夜模式
+
+![纸间立体书架（深夜模式）](docs/images/night.png)
+
+### 日间纯净与多主题色盘
+
+![纸间多主题切换面板](docs/images/themes.png)
+
+---
 
 ## 核心功能
 
@@ -46,19 +67,18 @@
   - 另支持导入 `.pdf`、`.doc`/`.docx`、`.ppt`/`.pptx`、`.xls`/`.xlsx`、`.csv`、`.rtf` 作为只读文档预览或调用系统默认程序打开；支持粘贴 PNG/JPEG/GIF/WebP 图片（单张 ≤ 20 MiB），以独立附件同步并在正文保持 `assets/` 相对路径。
 - **丝滑滑动交互、设置中心与离线音效**：
   - 书柜缩略图支持鼠标悬停自动滑览全部书脊（安卓端支持手指横向拖动），3D 书架支持左右边缘悬停自动滑动、滚轮横滑、可拖动进度轨与 60fps 零回流渲染（安卓端滑动自动聚焦居中书本）。
-  - 顶栏提供「⚙ 设置」面板统一管理书架与翻页音效、代码块与编辑器行号、默认收起工具栏及字号；窗口窄化时优先保留文档路径面包屑，次要按钮自动收纳至溢出菜单。
+  - 顶栏提供「⚙ 设置」面板统一管理书架与翻页音效、代码块与编辑器行号、默认收起工具栏及字号；窗口窄化时优先保留文档路径面包屑，次要按钮自动收纳至溢出菜单；关闭桌面窗口支持最小化至系统托盘后台运行，二次启动秒开。
 - **全层级跨端分享与免登录公开导入**：
   - 书柜/书架页、笔记本页、具体章节与独立书页均可一键生成分享链接（支持离线压缩链接 `paper-share://v1/...`，带 512 KB 内存上限保护；已同步至 GitHub 的内容另支持超短链接，公开仓库免登录高速导入不触限流，且自动兼容超长中文标题）。
   - 桌面端、网页版与安卓端完全互通，在「导入」中粘贴链接即可预览内容并安全还原到本机（自动去重，不覆盖原有笔记）。
 - **本地优先、多平台 Git 同步与自定义主题**：
-  - 支持连接 **GitHub、Gitee（码云）、GitLab、GitCode** 仓库实现多端同步与离线恢复；启动优先从本地瞬间加载，同步完成进度条平滑收起。
-  - 内置日间、夜间、浅绿护眼、浅黄阅读、**淡蓝护眼**、**自定义色盘**与跟随系统主题，全站采用柔和选区高亮与统一纸面线框圆角风格。
+  - 支持连接 **GitHub、Gitee（码云）、GitLab、GitCode** 仓库实现多端同步与离线恢复；内置日间、夜间、浅绿护眼、浅黄阅读、**淡蓝护眼**、**自定义色盘**与跟随系统主题，全站采用柔和选区高亮与统一纸面线框圆角风格。
 
 ## Android 客户端
 
 原生 Kotlin + Jetpack Compose 客户端（`paper-notes-android.apk`，支持 Android 8.0 / API 26 及以上），为手机单手触摸、滑动与系统返回手势重新设计，与 Windows 桌面版、网页版共用同一 Git 仓库数据结构（`docs/cabinets.json`、`docs/notebooks/`、`docs/pages/`）：
 
-- 支持离线优先写作、所见即写与源码双模式、离线 Mermaid 节点图渲染、6 套主题（含淡蓝护眼）、更纤薄的 3D 立体书架与滑动自动居中选中、章节拖放排序、全层级分享与链接导入。
+- 支持离线优先写作、所见即写与源码双模式、顶部非阻塞同步进度条、离线 Mermaid 节点图渲染、6 套主题（含淡蓝护眼）、更纤薄的 3D 立体书架与滑动自动居中选中、章节「第 XX 章 / XX 话」可折叠分组、拖放排序、全层级分享与链接导入。
 - 令牌通过 Android Keystore（AES-256-GCM）按仓库隔离加密，文件与图片导入采用系统 SAF / Photo Picker，无需全局存储权限。
 - 源码与构建说明见 [android/README.md](android/README.md)。
 

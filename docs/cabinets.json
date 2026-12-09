@@ -16,6 +16,10 @@
     {
       "id": "afa0ba25-292e-4fb9-91e3-2226fb03fc01",
       "title": "简历"
+    },
+    {
+      "id": "0e089545-8690-4ec0-95e8-9e4696231e41",
+      "title": "EDU临时书柜"
     }
   ],
   "assignments": {
@@ -31,6 +35,11 @@
     "page_p_480bb8bb4a514a0f9d0a1522178a9c14_6YOR5bCn6ZuvX-eugOWOhumdouivlemAkOWtl-eov-S4juS4muWKoeS4k-S4muefpeivhueyvuiusg": "afa0ba25-292e-4fb9-91e3-2226fb03fc01",
     "page_p_4bd2719cbd1d4905bb07c23e5b3d22e3_6buR6ams55u06IGYX-S4muWKoeefpeivhueyvuiusuS4jumdouivlemAkOWtl-eov1_lrozmlbTniYg": "afa0ba25-292e-4fb9-91e3-2226fb03fc01",
     "page_p_39cd7711e90e4867bf83fc83008a2869_6Z2i6K-V5rWL6K-V": "afa0ba25-292e-4fb9-91e3-2226fb03fc01",
-    "361be131941c49a0afd4a0bf26f75401": "b7649f83-532a-4824-9c7d-854c88bc4f95"
+    "361be131941c49a0afd4a0bf26f75401": "b7649f83-532a-4824-9c7d-854c88bc4f95",
+    "8af7b07771044cafb83dcfda0c2328b8": "0a3dbf19-8b1e-400f-9c41-7c925983d157",
+    "9778bd9cc7ef4cc1abe28dd29b5c6ccf": "0e089545-8690-4ec0-95e8-9e4696231e41",
+    "97370b6019444f7ea9ccb92e2aa0669b": "0e089545-8690-4ec0-95e8-9e4696231e41",
+    "e727f69158824fbd8627c2995b318fb0": "0e089545-8690-4ec0-95e8-9e4696231e41",
+    "bd8875e24702436b9644a0fdf1c36cfb": "0e089545-8690-4ec0-95e8-9e4696231e41"
   }
 }

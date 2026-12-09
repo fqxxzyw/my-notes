@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using PaperNotesDesktop;
@@ -26,6 +27,10 @@ internal static class DesktopAttachmentHarness
         AttachmentFiles.Write(root, "Alice/Notes", path, png);
         if (!AttachmentFiles.Read(root, "alice/notes", path).SequenceEqual(png)) throw new Exception("Image bytes changed");
         if (AttachmentFiles.Read(root, "other/notes", path) != null || AttachmentFiles.Read(root, "", path) != null) throw new Exception("Workspace isolation failed");
+        string imageUrl = AttachmentFiles.GetUrl(root, "alice/notes", path);
+        if (imageUrl == null || !imageUrl.StartsWith("https://paper-assets.local/repo-", StringComparison.Ordinal) || !imageUrl.EndsWith("/" + path, StringComparison.Ordinal))
+            throw new Exception("Desktop attachment URL was not scoped correctly");
+        if (AttachmentFiles.GetUrl(root, "other/notes", path) != null) throw new Exception("Missing image returned a URL");
         AttachmentFiles.Write(root, "alice/notes", path, png);
         Fails(() => AttachmentFiles.Write(root, "alice/notes", path, new byte[] { 137,80,78,71,13,10,26,10,9,2 }));
         Fails(() => AttachmentFiles.Write(root, "alice/notes", "docs/notebooks/book/assets/../../secret.png", png));
@@ -131,6 +136,33 @@ internal static class DesktopAttachmentHarness
         var allDoc = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var enumerated = SelectedImportFolder.EnumerateAll(sourceDirectory, allMd, allImg, allTxt, allDoc);
         if (!allTxt.Contains(txtFile) || !allDoc.Contains(pdfFile) || !enumerated.Any(item => (string)item["kind"] == "document")) throw new Exception("Multi-format folder enumeration failed");
+        string emptyDirectory = Path.Combine(sourceDirectory, "完全空目录");
+        Directory.CreateDirectory(emptyDirectory);
+        File.WriteAllText(Path.Combine(sourceDirectory, "不支持.exe"), "binary");
+        var allMd2 = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var allImg2 = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var allTxt2 = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var allDoc2 = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        List<string> unsupported, emptyFolders;
+        SelectedImportFolder.EnumerateAll(sourceDirectory, allMd2, allImg2, allTxt2, allDoc2, out unsupported, out emptyFolders);
+        if (!unsupported.Any(item => item.EndsWith("/不支持.exe", StringComparison.Ordinal))) throw new Exception("Unsupported file was not reported");
+        if (!emptyFolders.Any(item => item.EndsWith("完全空目录", StringComparison.Ordinal))) throw new Exception("Empty folder was not reported");
+
+        string chunkedPath = "docs/notebooks/book/assets/" + new string('3', 32) + ".png";
+        byte[] chunked = new byte[2 * 1024 * 1024 + 123];
+        Array.Copy(png, chunked, png.Length);
+        string uploadId = AttachmentUploads.Begin(root, "alice/notes", chunkedPath);
+        long next = AttachmentUploads.Append(uploadId, 0, chunked.Take(1024 * 1024).ToArray());
+        Fails(() => AttachmentUploads.Append(uploadId, next + 1, new byte[] { 1 }));
+        next = AttachmentUploads.Append(uploadId, next, chunked.Skip(1024 * 1024).ToArray());
+        if (next != chunked.Length) throw new Exception("Chunked upload length mismatch");
+        AttachmentUploads.Finish(uploadId);
+        if (!AttachmentFiles.Read(root, "alice/notes", chunkedPath).SequenceEqual(chunked)) throw new Exception("Chunked upload bytes changed");
+        if (Directory.GetFiles(Path.Combine(root, ".uploads"), "*.part").Length != 0) throw new Exception("Completed upload left temporary data");
+        string abortedId = AttachmentUploads.Begin(root, "alice/notes", chunkedPath.Replace('3', '4'));
+        AttachmentUploads.Abort(abortedId);
+        if (Directory.GetFiles(Path.Combine(root, ".uploads"), "*.part").Length != 0) throw new Exception("Aborted upload left temporary data");
+        Fails(() => AttachmentUploads.Begin(root, "alice/notes", "docs/notebooks/book/assets/../../secret.png"));
         Console.WriteLine("Desktop attachment storage passed.");
     }
 }

@@ -8,7 +8,7 @@ async function load(path) {
   const result = await build({ entryPoints: [path], bundle: true, platform: 'node', format: 'esm', write: false })
   return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].contents).toString('base64')}`)
 }
-const { readNotebookChapterOrder, writeNotebookChapterOrder, sortChapters } = await load('docs/.vitepress/theme/notebookChapterOrder.ts')
+const { readNotebookChapterGroups, readNotebookChapterOrder, writeNotebookChapterGroups, writeNotebookChapterOrder, sortChapters } = await load('docs/.vitepress/theme/notebookChapterOrder.ts')
 const { readNotebookDescription, writeNotebookDescription } = await load('docs/.vitepress/theme/notebookDescription.ts')
 const { createNotebookStore } = await load('docs/.vitepress/theme/notebookStore.ts')
 const { readRemoteCache, writeRemoteCache } = await load('docs/.vitepress/theme/remoteCache.ts')
@@ -68,12 +68,14 @@ test('one atomic index write carries description and order; remote version misma
     throw new Error(`unexpected ${method} ${path}`)
   }
   const store = createNotebookStore('example/repo'); store.setToken('fake')
-  const entry = { id: 'book', title: '笔记', sha: sha('f'), indexContent: original, description: '新简介', chapterOrder: ['second', 'first'] }
+  const entry = { id: 'book', title: '笔记', sha: sha('f'), indexContent: original, description: '新简介', chapterOrder: ['second', 'first'], chapterGroups: [{ path: '资料', title: '资料夹' }] }
   const result = await store.syncBatch([entry], [])
   assert.equal(submitted.length, 1)
   assert.ok(submitted[0].content.startsWith(original))
   assert.equal(readNotebookDescription(submitted[0].content), '新简介')
   assert.deepEqual(readNotebookChapterOrder(submitted[0].content), ['second', 'first'])
+  assert.deepEqual(readNotebookChapterGroups(submitted[0].content), [{ path: '资料', title: '资料夹' }])
+  assert.deepEqual(result.books[0].chapterGroups, [{ path: '资料', title: '资料夹' }])
   assert.equal(result.books[0].indexContent, submitted[0].content)
   writes = 0
   await assert.rejects(store.syncBatch([{ ...entry, sha: sha('1') }], []), error => error.code === 'conflict')
@@ -112,13 +114,16 @@ test('embedded clipboard image survives fake GitHub sync and restore as exact Ma
 
 test('offline snapshots retain order and accept old snapshots with no ordering', () => {
   const sha = 'a'.repeat(40), values = new Map(), storage = { getItem: key => values.get(key) || null, setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) }
-  const snapshot = { head: sha, books: [{ id: 'book', title: '笔记', sha, chapterOrder: ['b', 'a'] }], chapters: { book: [] }, catalog: { catalog: { cabinets: [{ id: 'general', title: '默认书柜' }], assignments: {} }, sha: '' } }
+  const snapshot = { head: sha, books: [{ id: 'book', title: '笔记', sha, chapterOrder: ['b', 'a'], chapterGroups: [{ path: '资料', title: '资料夹' }] }], chapters: { book: [] }, catalog: { catalog: { cabinets: [{ id: 'general', title: '默认书柜' }], assignments: {} }, sha: '' } }
   writeRemoteCache(snapshot, 'example/repo', storage)
   assert.deepEqual(readRemoteCache('example/repo', storage).books[0].chapterOrder, ['b', 'a'])
+  assert.deepEqual(readRemoteCache('example/repo', storage).books[0].chapterGroups, [{ path: '资料', title: '资料夹' }])
   delete snapshot.books[0].chapterOrder
-  snapshot.books[0].indexContent = writeNotebookChapterOrder('# 笔记\n', ['b', 'a'])
+  delete snapshot.books[0].chapterGroups
+  snapshot.books[0].indexContent = writeNotebookChapterOrder(writeNotebookChapterGroups('# 笔记\n', [{ path: '资料', title: '资料夹' }]), ['b', 'a'])
   writeRemoteCache(snapshot, 'example/repo', storage)
   assert.deepEqual(readRemoteCache('example/repo', storage).books[0].chapterOrder, ['b', 'a'])
+  assert.deepEqual(readRemoteCache('example/repo', storage).books[0].chapterGroups, [{ path: '资料', title: '资料夹' }])
   snapshot.books[0].indexContent = '# 笔记\n<!-- paper-notes-chapter-order:damaged -->\n'
   writeRemoteCache(snapshot, 'example/repo', storage)
   assert.equal(readRemoteCache('example/repo', storage).stale, true)

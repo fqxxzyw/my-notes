@@ -9,7 +9,7 @@ export interface DroppedDocumentFile { path: string; name: string; ext: string; 
 export interface DroppedSkip { path: string; reason: 'not-markdown' | 'too-large' | 'too-many' | 'invalid-utf8' | 'read-error' | 'unsupported' | 'invalid-path' | 'invalid-image' | 'ambiguous' }
 export interface DroppedLocalResource { markdownPath: string; target: string }
 export interface DroppedImage { path: string; bytes: Uint8Array; references: DroppedLocalResource[] }
-export interface DroppedMarkdownResult { files: DroppedMarkdownFile[]; documents?: DroppedDocumentFile[]; folders: string[]; skipped: DroppedSkip[]; localResources: DroppedLocalResource[]; images: DroppedImage[] }
+export interface DroppedMarkdownResult { files: DroppedMarkdownFile[]; documents?: DroppedDocumentFile[]; folders: string[]; emptyFolders?: string[]; skipped: DroppedSkip[]; localResources: DroppedLocalResource[]; images: DroppedImage[] }
 export interface DropReadLimits { maxFiles?: number; maxFileBytes?: number; maxTotalBytes?: number; maxEntries?: number; maxDepth?: number; maxImages?: number; maxImageBytes?: number; maxTotalImageBytes?: number; maxDocuments?: number; maxDocumentBytes?: number; maxTotalDocumentBytes?: number; allowOtherFiles?: boolean; referenceFiles?: DroppedMarkdownFile[]; selectedImageFolder?: boolean }
 
 interface Entry {

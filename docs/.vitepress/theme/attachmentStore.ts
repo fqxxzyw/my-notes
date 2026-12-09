@@ -109,7 +109,7 @@ function desktopOrigin(): boolean {
   return typeof location !== 'undefined' && location.protocol === 'https:' && location.hostname === 'paper.local' && (location.pathname === '/my-notes' || location.pathname.startsWith('/my-notes/'))
 }
 
-function desktopRequest(action: 'attachment.get' | 'attachment.put', repository: string | null | undefined, path: string, data?: string): Promise<string | null> {
+function desktopRequest(action: 'attachment.get' | 'attachment.put' | 'attachment.url', repository: string | null | undefined, path: string, data?: string): Promise<string | null> {
   const bridge = (window as unknown as { chrome?: { webview?: NativeBridge } }).chrome?.webview
   if (!bridge) return Promise.reject(new Error('无法连接桌面图片存储，请重新启动纸间。'))
   const id = crypto.randomUUID()
@@ -120,6 +120,11 @@ function desktopRequest(action: 'attachment.get' | 'attachment.put', repository:
       if (!reply || reply.channel !== 'paper-notes' || reply.id !== id) return
       clearTimeout(timer); bridge.removeEventListener('message', receive)
       if (!reply.ok) reject(new Error(typeof reply.error === 'string' ? reply.error : '无法访问本机图片。'))
+      else if (action === 'attachment.url') {
+        if (reply.url === null || reply.url === undefined) resolve(null)
+        else if (typeof reply.url === 'string' && /^https:\/\/paper-assets\.local\/[a-z0-9-]+\/docs\/(?:notebooks\/[A-Za-z0-9_-]+\/assets\/[a-f0-9]{32}|pages\/assets\/[a-f0-9]{32})\.(?:png|jpg|gif|webp)$/.test(reply.url)) resolve(reply.url)
+        else reject(new Error('本机图片地址无效。'))
+      }
       else if (reply.data === null || reply.data === undefined || typeof reply.data === 'string') resolve(reply.data ?? null)
       else reject(new Error('本机图片数据无效。'))
     }
@@ -148,6 +153,48 @@ function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index])
 }
 
+const UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+/** A binary upload is split into bounded messages so neither process ever
+ * holds a base64 copy of an entire 20 MiB image. */
+function desktopChunkRequest(action: 'attachment.begin' | 'attachment.chunk' | 'attachment.finish' | 'attachment.abort', payload: Record<string, unknown>, timeoutMs = 60000): Promise<any> {
+  const bridge = (window as unknown as { chrome?: { webview?: NativeBridge } }).chrome?.webview
+  if (!bridge) return Promise.reject(new Error('无法连接桌面图片存储，请重新启动纸间。'))
+  const id = crypto.randomUUID()
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { bridge.removeEventListener('message', receive); reject(new Error('保存本机图片超时，请重试。')) }, timeoutMs)
+    const receive = (event: MessageEvent) => {
+      const reply = event.data
+      if (!reply || reply.channel !== 'paper-notes' || reply.id !== id) return
+      clearTimeout(timer); bridge.removeEventListener('message', receive)
+      if (!reply.ok) reject(new Error(typeof reply.error === 'string' ? reply.error : '无法保存本机图片。'))
+      else resolve(reply)
+    }
+    bridge.addEventListener('message', receive)
+    try { bridge.postMessage({ channel: 'paper-notes', action, id, ...payload }) }
+    catch { clearTimeout(timer); bridge.removeEventListener('message', receive); reject(new Error('无法连接桌面图片存储。')) }
+  })
+}
+
+async function writeDesktopBytes(repository: string | null | undefined, path: string, bytes: Uint8Array): Promise<void> {
+  let uploadId = ''
+  try {
+    const begun = await desktopChunkRequest('attachment.begin', { repository: repository ? normalizeRepository(repository) : '', path })
+    if (typeof begun.uploadId !== 'string' || !/^[a-f0-9]{32}$/.test(begun.uploadId)) throw new Error('本机图片上传初始化失败。')
+    uploadId = begun.uploadId
+    for (let offset = 0; offset < bytes.length; offset += UPLOAD_CHUNK_BYTES) {
+      const chunk = bytes.subarray(offset, Math.min(bytes.length, offset + UPLOAD_CHUNK_BYTES))
+      const reply = await desktopChunkRequest('attachment.chunk', { uploadId, offset: String(offset), data: encodeBytes(chunk) })
+      if (reply.offset !== offset + chunk.length) throw new Error('本机图片上传不完整，请重试。')
+    }
+    await desktopChunkRequest('attachment.finish', { uploadId })
+    uploadId = ''
+  } catch (error) {
+    if (uploadId) { try { await desktopChunkRequest('attachment.abort', { uploadId }) } catch { /* best effort */ } }
+    throw error
+  }
+}
+
 /** Desktop uses real immutable image files; websites retain IndexedDB storage. */
 export async function putAttachment(repository: string | null | undefined, attachment: NoteAttachment): Promise<void> {
   validateAttachment(attachment)
@@ -155,7 +202,17 @@ export async function putAttachment(repository: string | null | undefined, attac
   // Never overwrite an older IndexedDB copy with different bytes during migration.
   const old = await getIndexedAttachment(repository, attachment.path)
   if (old && !sameBytes(old.bytes, attachment.bytes)) throw new Error('图片路径已存在不同内容，已保留原文件。')
-  await desktopRequest('attachment.put', repository, attachment.path, encodeBytes(attachment.bytes))
+  await writeDesktopBytes(repository, attachment.path, attachment.bytes)
+}
+
+/** Desktop-only: a private same-origin URL served directly from disk.
+ * Returning null means the file is absent (or this is the web edition), so
+ * callers can fall back to attachment.get and the IndexedDB store.
+ */
+export async function getAttachmentUrl(repository: string | null | undefined, path: string): Promise<string | null> {
+  validateAttachmentPath(path)
+  if (!desktopOrigin()) return null
+  return desktopRequest('attachment.url', repository, path)
 }
 
 export async function getAttachment(repository: string | null | undefined, path: string): Promise<NoteAttachment | null> {
@@ -170,7 +227,7 @@ export async function getAttachment(repository: string | null | undefined, path:
   if (!current && old) {
     // The old IndexedDB record is retained until migration is confirmed.
     // If the disk is unavailable the existing copy remains readable.
-    try { await desktopRequest('attachment.put', repository, path, encodeBytes(old.bytes)) } catch { /* retain readable old copy */ }
+    try { await writeDesktopBytes(repository, path, old.bytes) } catch { /* retain readable old copy */ }
     return old
   }
   return current

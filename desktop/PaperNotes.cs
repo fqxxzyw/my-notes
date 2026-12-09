@@ -180,6 +180,7 @@ namespace PaperNotesDesktop
     // website or the WebView cache. Paths come from a strict managed namespace.
     internal static class AttachmentFiles
     {
+        internal const string VirtualHost = "paper-assets.local";
         private const int MaximumBytes = 20 * 1024 * 1024;
         private static readonly Regex AllowedPath = new Regex(@"^docs/(?:notebooks/[A-Za-z0-9_-]+|pages)/assets/[a-f0-9]{32}\.(?:png|jpg|gif|webp)$", RegexOptions.CultureInvariant);
 
@@ -252,6 +253,20 @@ namespace PaperNotesDesktop
             return bytes;
         }
 
+        // The page can load the immutable file directly from a private virtual
+        // host. This avoids copying a multi-megabyte image through a base64
+        // WebMessage (and the corresponding managed-heap high-water mark).
+        internal static string GetUrl(string baseDirectory, string repository, string path)
+        {
+            string file = Resolve(baseDirectory, repository, path);
+            CheckParents(baseDirectory, file, false);
+            if (!File.Exists(file)) return null;
+            if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) throw new InvalidOperationException("图片附件不能是链接。");
+            long length = new FileInfo(file).Length;
+            if (length <= 0 || length > MaximumBytes) throw new InvalidOperationException("图片附件为空或超过 20 MiB。");
+            return "https://" + VirtualHost + "/" + RepositoryScope(repository) + "/" + path;
+        }
+
         internal static void Write(string baseDirectory, string repository, string path, byte[] bytes)
         {
             string file = Resolve(baseDirectory, repository, path);
@@ -269,10 +284,171 @@ namespace PaperNotesDesktop
             finally { if (File.Exists(temporary)) File.Delete(temporary); }
         }
 
+        // Chunked uploads keep every WebMessage small. The assembled file is
+        // validated and moved into the immutable attachment location only on
+        // commit, so a partial transfer can never become a visible attachment.
+        internal static void ValidateTarget(string baseDirectory, string repository, string path)
+        {
+            Resolve(baseDirectory, repository, path);
+            CheckParents(baseDirectory, Resolve(baseDirectory, repository, path), false);
+        }
+
+        internal static string PrepareUploadDirectory(string baseDirectory)
+        {
+            string root = Path.GetFullPath(baseDirectory);
+            Directory.CreateDirectory(root);
+            CheckDirectory(root);
+            string uploads = Path.Combine(root, ".uploads");
+            Directory.CreateDirectory(uploads);
+            CheckDirectory(uploads);
+            return uploads;
+        }
+
+        internal static void CleanupUploads(string baseDirectory)
+        {
+            try
+            {
+                string uploads = Path.Combine(Path.GetFullPath(baseDirectory), ".uploads");
+                if (!Directory.Exists(uploads)) return;
+                CheckDirectory(uploads);
+                foreach (string file in Directory.GetFiles(uploads, "*.part"))
+                {
+                    try { File.Delete(file); } catch { }
+                }
+            }
+            catch { /* A locked or absent upload directory must not block startup. */ }
+        }
+
+        internal static void WriteFromFile(string baseDirectory, string repository, string path, string source)
+        {
+            string file = Resolve(baseDirectory, repository, path);
+            long length = new FileInfo(source).Length;
+            if (length <= 0 || length > MaximumBytes) throw new InvalidOperationException("图片为空或超过 20 MiB。");
+            byte[] header = new byte[16];
+            int headerLength;
+            using (FileStream input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read))
+                headerLength = input.Read(header, 0, header.Length);
+            if (headerLength < 8) throw new InvalidOperationException("图片数据无效。");
+            byte[] probe = new byte[headerLength];
+            Array.Copy(header, probe, headerLength);
+            ValidateImage(path, probe);
+            CheckParents(baseDirectory, file, true);
+            if (File.Exists(file))
+            {
+                if (!SameFile(file, source)) throw new InvalidOperationException("图片路径已存在不同内容，已保留原文件。");
+                File.Delete(source);
+                return;
+            }
+            try { File.Move(source, file); }
+            catch (IOException)
+            {
+                if (!File.Exists(file)) throw;
+                if (!SameFile(file, source)) throw new InvalidOperationException("图片路径已存在不同内容，已保留原文件。");
+                File.Delete(source);
+            }
+        }
+
+        private static bool SameFile(string left, string right)
+        {
+            long leftLength = new FileInfo(left).Length, rightLength = new FileInfo(right).Length;
+            if (leftLength != rightLength) return false;
+            using (FileStream a = new FileStream(left, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (FileStream b = new FileStream(right, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                byte[] bufferA = new byte[64 * 1024], bufferB = new byte[64 * 1024];
+                while (true)
+                {
+                    int countA = a.Read(bufferA, 0, bufferA.Length);
+                    int countB = b.Read(bufferB, 0, bufferB.Length);
+                    if (countA != countB) return false;
+                    if (countA == 0) return true;
+                    for (int i = 0; i < countA; i++) if (bufferA[i] != bufferB[i]) return false;
+                }
+            }
+        }
+
         private static void VerifySame(byte[] existing, byte[] next)
         {
             if (existing == null || existing.Length != next.Length) throw new InvalidOperationException("图片路径已存在不同内容，已保留原文件。");
             for (int i = 0; i < existing.Length; i++) if (existing[i] != next[i]) throw new InvalidOperationException("图片路径已存在不同内容，已保留原文件。");
+        }
+    }
+
+    internal static class AttachmentUploads
+    {
+        private const int MaximumBytes = 20 * 1024 * 1024;
+        private sealed class Upload
+        {
+            internal string BaseDirectory, Repository, Path, Temporary;
+            internal long Offset;
+            internal DateTime LastWrite;
+        }
+        private static readonly Dictionary<string, Upload> pending = new Dictionary<string, Upload>();
+        private static readonly object gate = new object();
+
+        internal static string Begin(string baseDirectory, string repository, string path)
+        {
+            AttachmentFiles.ValidateTarget(baseDirectory, repository, path);
+            string directory = AttachmentFiles.PrepareUploadDirectory(baseDirectory);
+            string id = Guid.NewGuid().ToString("N");
+            string temporary = Path.Combine(directory, id + ".part");
+            using (new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+            lock (gate)
+            {
+                pending[id] = new Upload { BaseDirectory = baseDirectory, Repository = repository, Path = path, Temporary = temporary, LastWrite = DateTime.UtcNow };
+            }
+            return id;
+        }
+
+        internal static long Append(string id, long offset, byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0 || bytes.Length > 2 * 1024 * 1024) throw new InvalidOperationException("图片分块大小无效。");
+            lock (gate)
+            {
+                Upload upload;
+                if (!pending.TryGetValue(id ?? "", out upload)) throw new InvalidOperationException("图片上传已失效，请重试。");
+                if (offset != upload.Offset) throw new InvalidOperationException("图片上传顺序无效，请重试。");
+                if (upload.Offset + bytes.Length > MaximumBytes) throw new InvalidOperationException("图片为空或超过 20 MiB。");
+                using (FileStream stream = new FileStream(upload.Temporary, FileMode.Append, FileAccess.Write, FileShare.None))
+                    stream.Write(bytes, 0, bytes.Length);
+                upload.Offset += bytes.Length;
+                upload.LastWrite = DateTime.UtcNow;
+                return upload.Offset;
+            }
+        }
+
+        internal static void Finish(string id)
+        {
+            Upload upload;
+            lock (gate)
+            {
+                if (!pending.TryGetValue(id ?? "", out upload)) throw new InvalidOperationException("图片上传已失效，请重试。");
+                pending.Remove(id);
+            }
+            try
+            {
+                if (upload.Offset <= 0) throw new InvalidOperationException("图片为空。");
+                AttachmentFiles.WriteFromFile(upload.BaseDirectory, upload.Repository, upload.Path, upload.Temporary);
+            }
+            finally { try { if (File.Exists(upload.Temporary)) File.Delete(upload.Temporary); } catch { } }
+        }
+
+        internal static void Abort(string id)
+        {
+            Upload upload;
+            lock (gate)
+            {
+                if (!pending.TryGetValue(id ?? "", out upload)) return;
+                pending.Remove(id);
+            }
+            try { if (File.Exists(upload.Temporary)) File.Delete(upload.Temporary); } catch { }
+        }
+
+        internal static void AbortAll()
+        {
+            List<string> ids;
+            lock (gate) { ids = new List<string>(pending.Keys); }
+            foreach (string id in ids) Abort(id);
         }
     }
 
@@ -781,6 +957,14 @@ namespace PaperNotesDesktop
 
         internal static List<Dictionary<string, object>> EnumerateAll(string selected, HashSet<string> markdownPaths, HashSet<string> imagePaths, HashSet<string> textPaths, HashSet<string> documentPaths)
         {
+            List<string> ignoredUnsupported, ignoredEmpty;
+            return EnumerateAll(selected, markdownPaths, imagePaths, textPaths, documentPaths, out ignoredUnsupported, out ignoredEmpty);
+        }
+
+        internal static List<Dictionary<string, object>> EnumerateAll(string selected, HashSet<string> markdownPaths, HashSet<string> imagePaths, HashSet<string> textPaths, HashSet<string> documentPaths, out List<string> unsupported, out List<string> emptyFolders)
+        {
+            unsupported = new List<string>();
+            emptyFolders = new List<string>();
             string root = Path.GetFullPath(selected).TrimEnd(Path.DirectorySeparatorChar);
             string driveRoot = Path.GetPathRoot(root);
             if (String.IsNullOrEmpty(driveRoot) || root.Length <= driveRoot.Length || (new DriveInfo(driveRoot).DriveType != DriveType.Fixed && new DriveInfo(driveRoot).DriveType != DriveType.Removable))
@@ -803,6 +987,11 @@ namespace PaperNotesDesktop
                 var item = pending.Pop();
                 var dirEntries = new List<string>(Directory.EnumerateFileSystemEntries(item.Key));
                 dirEntries.Sort(StringComparer.CurrentCultureIgnoreCase);
+                if (dirEntries.Count == 0)
+                {
+                    string emptyName = item.Key == root ? rootName : rootName + "/" + item.Key.Substring(prefix.Length).Replace('\\', '/');
+                    emptyFolders.Add(emptyName);
+                }
                 var subdirs = new List<string>();
                 foreach (string entry in dirEntries)
                 {
@@ -821,8 +1010,8 @@ namespace PaperNotesDesktop
                     bool text = textPaths != null && extension == ".txt";
                     bool document = documentPaths != null && ReferencedImageFiles.IsSupportedDocumentExtension(extension);
                     bool image = extension == ".png" || extension == ".jpg" || extension == ".jpeg" || extension == ".gif" || extension == ".webp";
-                    if (!markdown && !text && !document && !image) continue;
                     string relative = rootName + "/" + path.Substring(prefix.Length).Replace('\\', '/');
+                    if (!markdown && !text && !document && !image) { unsupported.Add(relative); continue; }
                     metadataLength += path.Length + relative.Length;
                     if (metadataLength > 2 * 1024 * 1024) throw new InvalidOperationException("文件夹路径信息过大，请选择更具体的笔记文件夹。");
                     string kind = markdown ? "markdown" : text ? "text" : document ? "document" : "image";
@@ -970,6 +1159,15 @@ namespace PaperNotesDesktop
                 core.SetVirtualHostNameToFolderMapping(
                     AppHost, Path.Combine(root, "site"),
                     Microsoft.Web.WebView2.Core.CoreWebView2HostResourceAccessKind.DenyCors);
+                // Attachments are immutable, separately stored files. Mapping
+                // them read-only lets Chromium stream and cache images without
+                // base64 JSON copies in the host and renderer heaps.
+                string attachmentDirectory = Path.Combine(Path.GetDirectoryName(profile), "附件");
+                Directory.CreateDirectory(attachmentDirectory);
+                AttachmentFiles.CleanupUploads(attachmentDirectory);
+                core.SetVirtualHostNameToFolderMapping(
+                    AttachmentFiles.VirtualHost, attachmentDirectory,
+                    Microsoft.Web.WebView2.Core.CoreWebView2HostResourceAccessKind.DenyCors);
                 core.NavigationStarting += NavigationStarting;
                 core.NavigationCompleted += StartupNavigationCompleted;
                 core.NewWindowRequested += NewWindowRequested;
@@ -989,6 +1187,20 @@ namespace PaperNotesDesktop
         {
             base.OnResize(args);
             if (resizeGrips != null) LayoutResizeGrips();
+            if (WindowState == FormWindowState.Minimized) SetMemoryLevel(true);
+            else if (Visible) SetMemoryLevel(false);
+        }
+
+        private void SetMemoryLevel(bool low)
+        {
+            try
+            {
+                if (webView != null && webView.CoreWebView2 != null)
+                    webView.CoreWebView2.MemoryUsageTargetLevel = low
+                        ? Microsoft.Web.WebView2.Core.CoreWebView2MemoryUsageTargetLevel.Low
+                        : Microsoft.Web.WebView2.Core.CoreWebView2MemoryUsageTargetLevel.Normal;
+            }
+            catch { /* Older WebView2 runtimes still run without the hint. */ }
         }
 
         private void LayoutResizeGrips()
@@ -1029,9 +1241,9 @@ namespace PaperNotesDesktop
         private void RestoreFromTray()
         {
             if (IsDisposed) return;
-            ShowInTaskbar = true;
             if (!Visible) Show();
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            SetMemoryLevel(false);
             Activate();
             BringToFront();
         }
@@ -1040,6 +1252,9 @@ namespace PaperNotesDesktop
         {
             allowExit = true;
             if (trayIcon != null) trayIcon.Visible = false;
+            // Hide the native frame before WebView2 is torn down; otherwise its
+            // white host surface can flash while the control is being disposed.
+            if (Visible) Hide();
             Close();
         }
 
@@ -1048,8 +1263,11 @@ namespace PaperNotesDesktop
             if (!allowExit && e.CloseReason == CloseReason.UserClosing)
             {
                 e.Cancel = true;
+                // A hidden window already disappears from the taskbar. Changing
+                // ShowInTaskbar recreates its HWND and can blank the WebView2
+                // surface, so keep the same handle for tray restore.
+                SetMemoryLevel(true);
                 Hide();
-                ShowInTaskbar = false;
                 if (!trayHintShown && trayIcon != null)
                 {
                     trayHintShown = true;
@@ -1066,6 +1284,7 @@ namespace PaperNotesDesktop
             if (disposing)
             {
                 try { if (wakeRegistration != null) wakeRegistration.Unregister(null); } catch { }
+                AttachmentUploads.AbortAll();
                 if (trayIcon != null) { trayIcon.Visible = false; trayIcon.Dispose(); }
                 if (trayMenu != null) trayMenu.Dispose();
             }
@@ -1085,10 +1304,16 @@ namespace PaperNotesDesktop
             int remaining = (startupScreen.AnimationsEnabled ? 1400 : 150) - (int)startupClock.ElapsedMilliseconds;
             if (remaining > 0) await Task.Delay(remaining);
             if (IsDisposed || webView == null || webView.CoreWebView2 == null) return;
+            // Start the page's fade-in while WebView2 is still offscreen. The
+            // branded splash stays opaque until the page is fully painted, so
+            // a half-painted browser surface can never flash over it.
+            webView.CoreWebView2.PostWebMessageAsJson("{\"channel\":\"paper-notes\",\"action\":\"ui.reveal\"}");
+            await Task.Delay(startupScreen.AnimationsEnabled ? 420 : 80);
+            if (IsDisposed || webView == null || webView.CoreWebView2 == null) return;
             webView.Dock = DockStyle.Fill;
+            startupScreen.BringToFront();
             startupScreen.StopAnimation();
             startupScreen.Visible = false;
-            webView.CoreWebView2.PostWebMessageAsJson("{\"channel\":\"paper-notes\",\"action\":\"ui.reveal\"}");
         }
 
         // Retain native window sizing and snapping while suppressing the entire caption.
@@ -1238,24 +1463,30 @@ namespace PaperNotesDesktop
                     selectedDocumentPaths.Clear();
                     selectedMarkdownNormalized.Clear();
                     var files = new List<Dictionary<string, object>>();
+                    bool cancelled = false;
                     using (var picker = new FolderBrowserDialog())
                     {
                         picker.Description = "选择包含笔记、图片或文档的文件夹";
                         picker.ShowNewFolderButton = false;
-                        if (picker.ShowDialog(this) == DialogResult.OK)
+                        cancelled = picker.ShowDialog(this) != DialogResult.OK;
+                        if (!cancelled)
                         {
                             var markdown = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                             var images = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                             var texts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                             var docs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                            files = SelectedImportFolder.EnumerateAll(picker.SelectedPath, markdown, images, texts, docs);
+                            List<string> unsupported, emptyFolders;
+                            files = SelectedImportFolder.EnumerateAll(picker.SelectedPath, markdown, images, texts, docs, out unsupported, out emptyFolders);
                             selectedMarkdownPaths.UnionWith(markdown);
                             selectedImagePaths.UnionWith(images);
                             selectedTextPaths.UnionWith(texts);
                             selectedDocumentPaths.UnionWith(docs);
+                            response["unsupported"] = unsupported.ToArray();
+                            response["emptyFolders"] = emptyFolders.ToArray();
                         }
                     }
                     response["files"] = files;
+                    response["cancelled"] = cancelled;
                     response["ok"] = true;
                     webView.CoreWebView2.PostWebMessageAsJson(json.Serialize(response));
                     return;
@@ -1405,7 +1636,32 @@ namespace PaperNotesDesktop
                     webView.CoreWebView2.PostWebMessageAsJson(json.Serialize(response));
                     return;
                 }
-                if (action == "attachment.get" || action == "attachment.put")
+                if (action == "attachment.begin" || action == "attachment.chunk" || action == "attachment.finish" || action == "attachment.abort")
+                {
+                    string baseDirectory = Path.Combine(Path.GetDirectoryName(profile), "附件");
+                    if (action == "attachment.begin")
+                    {
+                        response["uploadId"] = AttachmentUploads.Begin(baseDirectory, GetString(request, "repository"), GetString(request, "path"));
+                    }
+                    else if (action == "attachment.chunk")
+                    {
+                        string uploadId = GetString(request, "uploadId");
+                        long offset;
+                        if (!Int64.TryParse(GetString(request, "offset"), out offset) || offset < 0) throw new InvalidOperationException("图片上传偏移无效。");
+                        string encoded = GetString(request, "data");
+                        if (String.IsNullOrEmpty(encoded) || encoded.Length > 3 * 1024 * 1024) throw new InvalidOperationException("图片分块大小无效。");
+                        byte[] bytes;
+                        try { bytes = Convert.FromBase64String(encoded); }
+                        catch (FormatException) { throw new InvalidOperationException("图片分块数据无效。"); }
+                        response["offset"] = AttachmentUploads.Append(uploadId, offset, bytes);
+                    }
+                    else if (action == "attachment.finish") AttachmentUploads.Finish(GetString(request, "uploadId"));
+                    else AttachmentUploads.Abort(GetString(request, "uploadId"));
+                    response["ok"] = true;
+                    webView.CoreWebView2.PostWebMessageAsJson(json.Serialize(response));
+                    return;
+                }
+                if (action == "attachment.get" || action == "attachment.put" || action == "attachment.url")
                 {
                     string baseDirectory = Path.Combine(Path.GetDirectoryName(profile), "附件");
                     string repository = GetString(request, "repository");
@@ -1414,6 +1670,10 @@ namespace PaperNotesDesktop
                     {
                         byte[] bytes = AttachmentFiles.Read(baseDirectory, repository, path);
                         response["data"] = bytes == null ? null : Convert.ToBase64String(bytes);
+                    }
+                    else if (action == "attachment.url")
+                    {
+                        response["url"] = AttachmentFiles.GetUrl(baseDirectory, repository, path);
                     }
                     else
                     {

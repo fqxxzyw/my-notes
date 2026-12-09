@@ -1,12 +1,14 @@
 import { validateCatalog, type CatalogVersion } from './cabinetStore'
 import type { Chapter, Notebook, Page } from './notebookStore'
-import { namespaceKey } from './repository'
-import { readNotebookChapterOrder, validateChapterOrder } from './notebookChapterOrder'
+import { namespaceKey, normalizeRepository } from './repository'
+import { readNotebookChapterGroups, readNotebookChapterOrder, validateChapterGroups, validateChapterOrder } from './notebookChapterOrder'
 import { cleanMarkdownTitle } from './notebookTitle'
 
 /** A complete GitHub revision, separate from unsynchronized local drafts. */
 export type RemoteSnapshot = {
   head: string
+  /** Source HEADs belong to individual repositories and cannot be compared across them. */
+  sourceRepository?: string
   books: Notebook[]
   chapters: Record<string, Chapter[]>
   /** Older snapshots predate standalone pages; callers should restore before assuming none exist. */
@@ -52,8 +54,16 @@ function cleanSnapshot(value: unknown): RemoteSnapshot {
       try { chapterOrder = readNotebookChapterOrder(book.indexContent) }
       catch { badOrderMetadata = true }
     }
+    let chapterGroups: import('./notebookChapterOrder').ChapterGroupMeta[] | undefined
+    if (book.chapterGroups !== undefined) {
+      try { chapterGroups = validateChapterGroups(book.chapterGroups) }
+      catch { badOrderMetadata = true }
+    } else if (typeof book.indexContent === 'string') {
+      try { chapterGroups = readNotebookChapterGroups(book.indexContent) }
+      catch { badOrderMetadata = true }
+    }
     const cleanBookTitle = cleanMarkdownTitle(book.title) || book.title
-    return { id: book.id, title: cleanBookTitle, sha: book.sha, ...(book.description === undefined ? {} : { description: book.description as string }), ...(book.indexContent === undefined ? {} : { indexContent: book.indexContent as string }), ...(chapterOrder === undefined ? {} : { chapterOrder }) }
+    return { id: book.id, title: cleanBookTitle, sha: book.sha, ...(book.description === undefined ? {} : { description: book.description as string }), ...(book.indexContent === undefined ? {} : { indexContent: book.indexContent as string }), ...(chapterOrder === undefined ? {} : { chapterOrder }), ...(chapterGroups === undefined ? {} : { chapterGroups }) }
   })
   const allChapters = input.chapters as Record<string, unknown>
   if (Object.keys(allChapters).length !== books.length || Object.keys(allChapters).some(id => !ids.has(id))) {
@@ -99,8 +109,9 @@ function cleanSnapshot(value: unknown): RemoteSnapshot {
     })
   }
   if (typeof rawCatalog.sha !== 'string' || (rawCatalog.sha !== '' && !SHA.test(rawCatalog.sha))) throw new Error('远端书柜版本无效。')
+  if (input.sourceRepository !== undefined && (typeof input.sourceRepository !== 'string' || normalizeRepository(input.sourceRepository) !== input.sourceRepository)) throw new Error('远端快照来源无效。')
   if (input.stale !== undefined && typeof input.stale !== 'boolean') throw new Error('远端快照状态无效。')
-  return { head: input.head, books, chapters, ...(pages === undefined ? {} : { pages }), catalog: { catalog: validateCatalog(rawCatalog.catalog), sha: rawCatalog.sha }, ...(badOrderMetadata ? { stale: true } : input.stale === undefined ? {} : { stale: input.stale }) }
+  return { head: input.head, ...(input.sourceRepository === undefined ? {} : { sourceRepository: input.sourceRepository as string }), books, chapters, ...(pages === undefined ? {} : { pages }), catalog: { catalog: validateCatalog(rawCatalog.catalog), sha: rawCatalog.sha }, ...(badOrderMetadata ? { stale: true } : input.stale === undefined ? {} : { stale: input.stale }) }
 }
 
 /** Returns null for an absent, incomplete or unreadable cache; never alters drafts or a damaged cache. */

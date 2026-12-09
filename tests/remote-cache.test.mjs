@@ -22,6 +22,14 @@ function fakeStorage() {
   }
 }
 
+test('cached revision retains its repository identity and rejects malformed sources', () => {
+  const storage = fakeStorage()
+  writeRemoteCache({ ...snapshot, sourceRepository: 'gitee:team/notes' }, 'owner/primary', storage)
+  assert.equal(readRemoteCache('owner/primary', storage).sourceRepository, 'gitee:team/notes')
+  assert.throws(() => writeRemoteCache({ ...snapshot, sourceRepository: 'https://untrusted.example/x/y' }, 'owner/primary', storage))
+  assert.equal(readRemoteCache('owner/primary', storage).sourceRepository, 'gitee:team/notes')
+})
+
 test('a complete remote snapshot survives reload without storing unrelated fields', () => {
   const storage = fakeStorage()
   storage.values.set('paper-notes-draft:book1/chapter1', 'unsynchronized draft')

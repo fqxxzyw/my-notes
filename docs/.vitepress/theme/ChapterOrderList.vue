@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, reactive, ref } from 'vue'
 import type { Chapter } from './notebookStore'
 import { formatBadgeLabel, isMarkdownExt } from './documentFiles'
-import { chapterDisplayInfo, groupChaptersForDirectory } from './notebookChapterOrder'
+import { chapterDisplayInfo, groupChaptersForDirectory, type ChapterGroupMeta } from './notebookChapterOrder'
 import { cleanMarkdownTitle } from './notebookTitle'
 import { effectiveReadingProgress, type ReadingProgress } from './readingProgress'
 
@@ -11,8 +11,17 @@ function displayInfo(chapter: Chapter) {
   return chapterDisplayInfo(chapter, cleaned)
 }
 
-const props = defineProps<{ chapters: Chapter[]; filtered: Chapter[]; selectedId?: string; disabled?: boolean; searching?: boolean; readingStates?: Record<string, ReadingProgress>; showReadingProgress?: boolean; showProgressFraction?: boolean }>()
-const emit = defineEmits<{ open: [chapter: Chapter]; reorder: [ids: string[]]; rename: [chapter: Chapter]; toggleRead: [chapter: Chapter] }>()
+const props = defineProps<{ chapters: Chapter[]; filtered: Chapter[]; selectedId?: string; disabled?: boolean; searching?: boolean; groupMeta?: ChapterGroupMeta[]; readingStates?: Record<string, ReadingProgress>; showReadingProgress?: boolean; showProgressFraction?: boolean }>()
+const emit = defineEmits<{
+  open: [chapter: Chapter]
+  reorder: [ids: string[]]
+  rename: [chapter: Chapter]
+  toggleRead: [chapter: Chapter]
+  newInGroup: [path: string]
+  importInGroup: [path: string]
+  renameGroup: [path: string]
+  deleteGroup: [path: string]
+}>()
 const readingState = (chapter: Chapter) => props.readingStates?.[chapter.id] ?? { progress: 0, completed: false }
 const readingPercent = (chapter: Chapter) => Math.round(effectiveReadingProgress(readingState(chapter)))
 const drag = ref<{ id: string; ids: string[] } | null>(null)
@@ -20,7 +29,7 @@ const target = ref<{ id: string; after: boolean } | null>(null)
 const collapsedGroups = reactive<Record<string, boolean>>({})
 
 const canReorder = computed(() => !props.disabled && !props.searching && props.chapters.length > 1)
-const groups = computed(() => groupChaptersForDirectory(props.filtered))
+const groups = computed(() => groupChaptersForDirectory(props.filtered, props.groupMeta || []).filter(group => !props.searching || group.items.length > 0))
 const namedGroups = computed(() => groups.value.filter(g => !!g.groupName))
 const hasNamedGroups = computed(() => namedGroups.value.length > 0)
 const allCollapsed = computed(() => hasNamedGroups.value && namedGroups.value.every(g => collapsedGroups[g.key]))
@@ -144,17 +153,25 @@ function dropGap(event: DragEvent) {
 
     <template v-for="group in groups" :key="group.key">
       <section v-if="group.groupName" class="chapter-group" :class="{ 'is-collapsed': collapsedGroups[group.key] }">
-        <button
-          type="button"
-          class="chapter-group__header"
-          :aria-expanded="!collapsedGroups[group.key]"
-          @click="toggleGroup(group.key)"
-        >
-          <span class="chapter-group__chevron" aria-hidden="true">{{ collapsedGroups[group.key] ? '▸' : '▾' }}</span>
-          <span class="chapter-group__badge">第 {{ String(groupChapterOrdinal(group.key)).padStart(2, '0') }} 章</span>
-          <strong class="chapter-group__name">{{ group.groupName }}</strong>
-          <span class="chapter-group__count">{{ group.items.length }} 话</span>
-        </button>
+        <div class="chapter-group__header">
+          <button
+            type="button"
+            class="chapter-group__toggle"
+            :aria-expanded="!collapsedGroups[group.key]"
+            @click="toggleGroup(group.key)"
+          >
+            <span class="chapter-group__chevron" aria-hidden="true">{{ collapsedGroups[group.key] ? '▸' : '▾' }}</span>
+            <span class="chapter-group__badge">第 {{ String(groupChapterOrdinal(group.key)).padStart(2, '0') }} 章</span>
+            <strong class="chapter-group__name">{{ group.displayName }}</strong>
+            <span class="chapter-group__count">{{ group.items.length }} 话</span>
+          </button>
+          <div class="chapter-group__actions">
+            <button type="button" :disabled="disabled" :aria-label="`在${group.displayName}中新建章节`" title="在这个文件夹中新建章节" @click.stop="emit('newInGroup', group.path || group.groupName)">＋新建</button>
+            <button type="button" :disabled="disabled" :aria-label="`向${group.displayName}导入章节`" title="向这个文件夹导入 Markdown" @click.stop="emit('importInGroup', group.path || group.groupName)">导入</button>
+            <button type="button" :disabled="disabled" :aria-label="`重命名文件夹${group.displayName}`" title="重命名文件夹" @click.stop="emit('renameGroup', group.path || group.groupName)">重命名</button>
+            <button type="button" class="is-danger" :disabled="disabled" :aria-label="`删除文件夹${group.displayName}`" title="删除文件夹" @click.stop="emit('deleteGroup', group.path || group.groupName)">删除</button>
+          </div>
+        </div>
 
         <div v-show="!collapsedGroups[group.key]" class="chapter-group__items">
           <div
@@ -248,19 +265,35 @@ function dropGap(event: DragEvent) {
   background: color-mix(in srgb, var(--theme-soft, #f4f3f0) 45%, var(--panel, #fff));
   overflow: hidden;
 }
-.chapter-group__header {
-  width: 100%;
+.chapter-group__header { display: flex; align-items: stretch; gap: 0; }
+.chapter-group__toggle {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 12px 14px;
+  padding: 12px 8px 12px 14px;
   border: 0;
   background: transparent;
   color: var(--ink, #111);
   text-align: left;
   cursor: pointer;
 }
-.chapter-group__header:hover { background: color-mix(in srgb, var(--theme-soft, #f4f3f0) 85%, var(--panel, #fff)); }
+.chapter-group__toggle:hover { background: color-mix(in srgb, var(--theme-soft, #f4f3f0) 85%, var(--panel, #fff)); }
+.chapter-group__actions { flex: none; display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 3px; padding: 6px 8px 6px 0; }
+.chapter-group__actions button {
+  padding: 3px 7px;
+  border: 1px solid var(--line, #111);
+  border-radius: 4px;
+  background: var(--panel, #fff);
+  color: var(--ink, #111);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.chapter-group__actions button:not(:disabled):hover { background: var(--ink, #111); color: var(--panel, #fff); }
+.chapter-group__actions button.is-danger:not(:disabled):hover { background: #a52a2a; border-color: #a52a2a; }
+.chapter-group__actions button:disabled { opacity: .4; cursor: default; }
 .chapter-group__chevron { width: 14px; font-size: 12px; color: var(--muted, #666); }
 .chapter-group__badge {
   flex: none;

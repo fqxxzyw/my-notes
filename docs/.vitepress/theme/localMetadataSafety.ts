@@ -1,4 +1,4 @@
-import { validateChapterOrder } from './notebookChapterOrder'
+import { validateChapterGroups, validateChapterOrder } from './notebookChapterOrder'
 
 /** Keep loading other local data, but prevent writes if any metadata cannot be read. */
 export function restoreBookMetadataDrafts(input: unknown): { drafts: Record<string, any>; damaged: boolean } {
@@ -10,7 +10,7 @@ export function restoreBookMetadataDrafts(input: unknown): { drafts: Record<stri
     try {
       if (!value || typeof value.description !== 'string' || value.description.length > 500 || value.base?.id !== id || typeof value.base?.sha !== 'string' || typeof value.base?.indexContent !== 'string') throw new Error('invalid draft')
       if (value.title !== undefined && (typeof value.title !== 'string' || !value.title.trim() || value.title.trim().length > 120 || /[\r\n]/.test(value.title))) throw new Error('invalid draft title')
-      drafts[id] = { base: value.base, description: value.description, ...(value.title === undefined ? {} : { title: value.title.trim() }), ...(value.chapterOrder === undefined ? {} : { chapterOrder: validateChapterOrder(value.chapterOrder) }) }
+      drafts[id] = { base: value.base, description: value.description, ...(value.title === undefined ? {} : { title: value.title.trim() }), ...(value.chapterOrder === undefined ? {} : { chapterOrder: validateChapterOrder(value.chapterOrder) }), ...(value.chapterGroups === undefined ? {} : { chapterGroups: validateChapterGroups(value.chapterGroups) }) }
     } catch { damaged = true }
   }
   return { drafts, damaged }

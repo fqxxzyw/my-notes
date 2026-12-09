@@ -142,13 +142,30 @@ export async function pickDesktopImportFiles(): Promise<File[] | null> {
   return files
 }
 
+export type DesktopFolderPickerResult = {
+  files: File[]
+  skipped: DroppedSkip[]
+  emptyFolders: string[]
+}
+
+function importedFolderLabels(value: unknown): string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value) || value.length > 2000 || value.some(item => typeof item !== 'string' || !item || item.length > 4096 || /[\r\n\u0000]/.test(item))) {
+    throw new Error('选择的文件夹内容无效。')
+  }
+  return value as string[]
+}
+
 /** Multi-format desktop folder picker preserving relative paths for .md, .txt, images, and read-only documents. */
-export async function pickDesktopImportFolder(): Promise<File[] | null> {
+export async function pickDesktopImportFolder(): Promise<DesktopFolderPickerResult | null> {
   const bridge = bridgeForDesktop()
   if (!bridge) return null
   const response = await nativeRequest(bridge, 'import.pickFolder', {}, 10 * 60 * 1000)
+  if (response.cancelled === true) return null
   if (!Array.isArray(response.files) || response.files.length > 2000) throw new Error('选择的文件夹内容无效。')
-  return response.files.map((entry: any) => {
+  const skipped: DroppedSkip[] = importedFolderLabels(response.unsupported).map(path => ({ path, reason: 'unsupported' }))
+  const emptyFolders = importedFolderLabels(response.emptyFolders)
+  const files = response.files.map((entry: any) => {
     if (!entry || typeof entry.path !== 'string' || !/^[a-z]:[\\/]/i.test(entry.path) || typeof entry.relative !== 'string' || !entry.relative.includes('/') || entry.relative.startsWith('/') || /[\\\0]/.test(entry.relative) || entry.relative.split('/').some((part: string) => !part || part === '.' || part === '..') || !Number.isSafeInteger(entry.size) || entry.size < 0) throw new Error('选择的文件夹内容无效。')
     const name = entry.relative.split('/').pop()!
     const kind = typeof entry.kind === 'string' ? entry.kind : (entry.markdown ? 'markdown' : 'image')
@@ -175,6 +192,7 @@ export async function pickDesktopImportFolder(): Promise<File[] | null> {
     }
     return file as unknown as File
   })
+  return { files, skipped, emptyFolders }
 }
 
 /** Resolve only exact image references from the selected Markdown files.

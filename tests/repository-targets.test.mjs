@@ -3,12 +3,25 @@ import assert from 'node:assert/strict'
 import { build } from 'esbuild'
 
 const bundle = await build({ entryPoints: ['docs/.vitepress/theme/repositoryTargets.ts'], bundle: true, platform: 'node', format: 'esm', write: false })
-const { repositoryTargetsKey, loadRepositoryTargets, saveRepositoryTargets, bindRepositoryTarget, unbindRepositoryTarget, unbindRepositoryTargetChecked } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString('base64')}`)
+const { repositoryTargetsKey, loadRepositoryTargets, saveRepositoryTargets, bindRepositoryTarget, unbindRepositoryTarget, unbindRepositoryTargetChecked, loadRestoreRepository, saveRestoreRepository } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString('base64')}`)
 
 function storage() {
   const data = new Map()
   return { data, getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value) }
 }
+
+test('default restore source persists per workspace, follows binding and never stores credentials', () => {
+  const db = storage(), targets = ['gitee:team/notes', 'other/notes']
+  assert.equal(loadRestoreRepository('owner/main', targets, db), 'owner/main')
+  assert.equal(saveRestoreRepository('owner/main', targets, 'https://gitee.com/team/notes', db), 'gitee:team/notes')
+  assert.equal(loadRestoreRepository('owner/main', targets, db), 'gitee:team/notes')
+  assert.equal(loadRestoreRepository('other/workspace', targets, db), 'other/workspace')
+  assert.throws(() => saveRestoreRepository('owner/main', targets, 'unknown/notes', db), /已绑定/)
+  assert.equal(loadRestoreRepository('owner/main', targets, db), 'gitee:team/notes')
+  assert.equal(loadRestoreRepository('owner/main', ['other/notes'], db), 'owner/main')
+  assert.equal(loadRestoreRepository('owner/main', targets, db), 'gitee:team/notes')
+  assert.deepEqual([...db.data.values()], ['gitee:team/notes'])
+})
 
 test('targets persist canonical, distinct addresses without saving any credential', () => {
   const db = storage()

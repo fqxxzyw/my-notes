@@ -14,6 +14,24 @@ export function repositoryTargetsKey(workspaceRepository: string): string {
   return namespaceKey('paper-notes-sync-targets', workspaceRepository)
 }
 
+export function loadRestoreRepository(workspaceRepository: string, targets: readonly string[], storage?: TargetStorage): string {
+  const primary = normalizeRepository(workspaceRepository)
+  const raw = storageOrThrow(storage).getItem(namespaceKey('paper-notes-restore-source', primary))
+  if (!raw) return primary
+  try {
+    const selected = normalizeRepository(raw)
+    return [primary, ...normalizeTargets(primary, targets)].includes(selected) ? selected : primary
+  } catch { return primary }
+}
+
+export function saveRestoreRepository(workspaceRepository: string, targets: readonly string[], selectedRepository: string, storage?: TargetStorage): string {
+  const primary = normalizeRepository(workspaceRepository)
+  const selected = normalizeRepository(selectedRepository)
+  if (![primary, ...normalizeTargets(primary, targets)].includes(selected)) throw new Error('请选择已绑定的恢复仓库。')
+  storageOrThrow(storage).setItem(namespaceKey('paper-notes-restore-source', primary), selected)
+  return selected
+}
+
 function normalizeTargets(workspaceRepository: string, targets: readonly string[]): string[] {
   const primary = normalizeRepository(workspaceRepository)
   const unique = new Set<string>()

@@ -20,15 +20,15 @@ import ChapterOrderList from './ChapterOrderList.vue'
 import ThemePicker from './ThemePicker.vue'
 import SettingsModal from './SettingsModal.vue'
 import MultiRepositorySettings from './MultiRepositorySettings.vue'
-import { loadRepositoryTargets } from './repositoryTargets'
+import { loadRepositoryTargets, loadRestoreRepository, saveRestoreRepository } from './repositoryTargets'
 import { computeMirrorReconciliation, createIndexedDBMirrorStorage, createMultiRepositorySyncJournal, mirrorBlobSha, type MirrorChangeInput, type MirrorTransport } from './multiRepositorySync'
 import { createSyncIndicator, type TransferState } from './syncIndicator'
 import { hasUserData } from './workspaceData'
 import { localImageReferences, readDroppedMarkdown, type DroppedMarkdownResult } from './readDroppedMarkdown'
 import { pickDesktopImportFiles, pickDesktopImportFolder, pickDesktopMarkdownFiles, pickDesktopMarkdownFolder, resolveDesktopImportedImages } from './desktopImportImages'
-import { chapterDisplayInfo, compareImportedPaths, decodeEncodedChapterPath, sortChapters, validateChapterOrder } from './notebookChapterOrder'
+import { chapterDisplayInfo, compareImportedPaths, decodeEncodedChapterPath, readNotebookChapterGroups, sortChapters, validateChapterGroups, validateChapterOrder, writeNotebookChapterGroups, type ChapterGroupMeta } from './notebookChapterOrder'
 import { prepareLocalCollection, assertLocalMetadataWritable, restoreNotebookBase } from './localMetadataSafety'
-import { newAttachmentPath, putAttachment, getAttachment, attachmentMime, MAX_ATTACHMENT_BYTES, type NoteAttachment } from './attachmentStore'
+import { newAttachmentPath, putAttachment, getAttachment, getAttachmentUrl, attachmentMime, MAX_ATTACHMENT_BYTES, type NoteAttachment } from './attachmentStore'
 import { attachmentReferences, workspaceAttachmentPaths, workspaceEntriesMatch } from './attachmentReferences'
 import { applyImageUrls } from './imageUrls'
 import { rewriteImportedImages } from './rewriteImportedImages'
@@ -1111,6 +1111,7 @@ const initialRepository = getConfiguredRepository()
 const repository = ref(initialRepository)
 const repositoryInput = ref(initialRepository)
 const additionalRepositories = ref<string[]>([])
+const restoreRepository = ref(initialRepository)
 const additionalRepositoriesError = ref('')
 const additionalRepositoryPendingCounts = ref<Record<string, number>>({})
 const unconfirmedMirrorCount = ref(0)
@@ -1148,12 +1149,68 @@ const notice = ref('')
 const transferState = ref<TransferState>({ phase: 'idle' })
 const transferPercent = ref<number | null>(null)
 const transferDetail = ref('')
+const noticeRailPhase = ref<'idle' | 'show' | 'settling'>('idle')
+let noticeRailTimer: ReturnType<typeof setTimeout> | undefined
+let noticeRailSettleTimer: ReturnType<typeof setTimeout> | undefined
+function clearNoticeRailTimers() {
+  clearTimeout(noticeRailTimer)
+  clearTimeout(noticeRailSettleTimer)
+  noticeRailTimer = undefined
+  noticeRailSettleTimer = undefined
+}
 const transferIndicator = createSyncIndicator(state => {
   transferState.value = state
   if (state.phase === 'idle') {
     transferPercent.value = null
     transferDetail.value = ''
+    if (!busy.value && notice.value) notice.value = ''
   }
+})
+watch([notice, busy, () => transferState.value.phase], ([msg, isBusy, phase]) => {
+  if (isBusy || phase !== 'idle') {
+    clearNoticeRailTimers()
+    noticeRailPhase.value = 'idle'
+    return
+  }
+  if (!msg) {
+    clearNoticeRailTimers()
+    noticeRailPhase.value = 'idle'
+    return
+  }
+  clearNoticeRailTimers()
+  noticeRailPhase.value = 'show'
+  noticeRailTimer = setTimeout(() => {
+    noticeRailPhase.value = 'settling'
+    noticeRailSettleTimer = setTimeout(() => {
+      noticeRailPhase.value = 'idle'
+      if (notice.value === msg) notice.value = ''
+    }, 650)
+  }, 2400)
+})
+const topRailPhase = computed<'idle' | 'running' | 'success' | 'settling'>(() => {
+  if (transferState.value.phase !== 'idle') return transferState.value.phase
+  if (busy.value) return 'running'
+  if (noticeRailPhase.value === 'show') return 'success'
+  if (noticeRailPhase.value === 'settling') return 'settling'
+  return 'idle'
+})
+const topRailPercent = computed(() =>
+  transferState.value.phase === 'running' ? (transferPercent.value ?? 100) : 100
+)
+const topRailLabel = computed(() => {
+  if (transferState.value.phase === 'running') {
+    if (transferDetail.value) {
+      return `${transferDetail.value}${transferPercent.value !== null ? ` (${transferPercent.value}%)` : ''}`
+    }
+    return notice.value || (transferState.value.kind === 'sync' ? '同步中…' : '正在恢复…')
+  }
+  if (transferState.value.phase === 'success') {
+    return notice.value || transferDetail.value || (transferState.value.kind === 'sync' ? '同步完成 ✓' : '恢复完成 ✓')
+  }
+  if (busy.value) {
+    return transferDetail.value || notice.value || '正在读取或保存笔记…'
+  }
+  return notice.value
 })
 const view = ref<'read' | 'edit'>('read')
 const query = ref('')
@@ -1167,10 +1224,41 @@ const newBookCabinetName = ref('')
 const newNoteKind = ref<'book' | 'page'>('book')
 const newPageFormat = ref<'md' | 'txt'>('md')
 const newChapterFormat = ref<'md' | 'txt'>('md')
+const newChapterGroup = ref('')
+const creatingGroup = ref(false)
+const newGroupName = ref('')
+const groupError = ref('')
+const groupImportTarget = ref('')
 const importing = ref(false)
+const syncGuideOpen = ref(false)
+const syncGuideCloseButton = ref<HTMLButtonElement | null>(null)
+let syncGuideTrigger: HTMLElement | null = null
+const syncGuideSections = [
+  {
+    heading: '连接 GitHub（主仓库）',
+    text: '在 GitHub 创建笔记仓库，在令牌设置页创建精细访问令牌（Fine-grained token），选择该仓库并将 Contents 权限设为 Read and write；回到同步设置填写仓库地址和令牌即可连接。',
+    linkLabel: '打开 GitHub 令牌设置 ↗',
+    linkHref: 'https://github.com/settings/personal-access-tokens/new',
+  },
+  {
+    heading: '同时绑定 Gitee / GitLab / GitCode',
+    text: '在对应平台生成具备仓库读写权限的私人令牌，在「其他同步仓库」填写仓库地址与该仓库的令牌，点击「验证并绑定」。每个仓库独立加密保存自己的令牌。',
+    linkLabel: '打开 Gitee 私人令牌 ↗',
+    linkHref: 'https://gitee.com/profile/personal_access_tokens',
+  },
+  {
+    heading: '多仓库同步、恢复与冲突处理',
+    text: '点击「同步」时，默认会把改动同步到所有已绑定的仓库；点击「恢复」时，仅从你在「默认恢复仓库」里选中的单个仓库拉取。如果某个仓库的远端内容与本机不一致，可直接选择「保留本机版本（覆盖远端）」或「使用该远端版本（拉取恢复）」，统一之后两端仓库完全一致，再恢复就不会再产生冲突。',
+  },
+  {
+    heading: '令牌安全提示',
+    text: '访问令牌相当于仓库钥匙，桌面版使用当前 Windows 账户 DPAPI 加密保存在本机，请勿将令牌写入笔记正文或提交到公开仓库。',
+  },
+] as const
 const draggingFiles = ref(false)
 const importFileInput = ref<HTMLInputElement | null>(null)
 const importFolderInput = ref<HTMLInputElement | null>(null)
+const groupImportFileInput = ref<HTMLInputElement | null>(null)
 const repairFolderInput = ref<HTMLInputElement | null>(null)
 const repairImageFolderInput = ref<HTMLInputElement | null>(null)
 const moveBooksTarget = ref('')
@@ -1178,7 +1266,7 @@ const deleteCabinetIds = ref<string[]>([])
 const renamingCabinetId = ref('')
 const renamingCabinetName = ref('')
 const renameCabinetError = ref('')
-const renamingItem = ref<null | { kind: 'book'; book: ShelfBook } | { kind: 'chapter'; chapter: Chapter }>(null)
+const renamingItem = ref<null | { kind: 'book'; book: ShelfBook } | { kind: 'chapter'; chapter: Chapter } | { kind: 'group'; path: string }>(null)
 const renamingItemName = ref('')
 const renameItemError = ref('')
 const editorSidebarOpen = ref(true)
@@ -1218,7 +1306,7 @@ let suspendDraft = false
 const localBooks = ref<ShelfBook[]>([])
 // Description and chapter order share the same index.md version, so changes
 // are kept in one draft and submitted together as notebook information.
-const bookDescriptionDrafts = ref<Record<string, { base: Notebook; description: string; chapterOrder?: string[]; title?: string }>>({})
+const bookDescriptionDrafts = ref<Record<string, { base: Notebook; description: string; chapterOrder?: string[]; chapterGroups?: ChapterGroupMeta[]; title?: string }>>({})
 const latestBookMetadata = ref<Notebook[]>([])
 let latestBookMetadataComplete = false
 const welcomeInitialized = ref(false)
@@ -1318,14 +1406,36 @@ function loadAdditionalRepositories() {
   if (!initialRepository) { additionalRepositories.value = []; additionalRepositoriesError.value = ''; return }
   try {
     additionalRepositories.value = loadRepositoryTargets(initialRepository); additionalRepositoriesError.value = ''
+    restoreRepository.value = loadRestoreRepository(initialRepository, additionalRepositories.value)
     if (additionalRepositories.value.length) void updateSecondaryCounts().catch(() => { additionalRepositoriesError.value = '无法读取多仓库待同步记录；请检查本机存储。' })
   }
   catch { additionalRepositoriesError.value = '无法读取其他同步仓库，原记录已保留；请检查本机存储。' }
 }
 function handleAdditionalRepositoriesChange(targets: string[]) {
   additionalRepositories.value = targets
+  restoreRepository.value = loadRestoreRepository(initialRepository, targets)
   additionalRepositoriesError.value = ''
   void updateSecondaryCounts().catch(() => { additionalRepositoriesError.value = '无法读取多仓库待同步记录；请检查本机存储。' })
+}
+function changeRestoreRepository(value: string) {
+  try {
+    restoreRepository.value = saveRestoreRepository(initialRepository, additionalRepositories.value, value)
+    notice.value = `默认恢复仓库已设为 ${parseRepository(restoreRepository.value).providerLabel} · ${parseRepository(restoreRepository.value).slug}。`
+  } catch (cause) { error.value = message(cause) }
+}
+function setRestoreRepository(event: Event) {
+  const input = event.target as HTMLSelectElement
+  changeRestoreRepository(input.value)
+  input.value = restoreRepository.value
+}
+function openSyncGuide() {
+  syncGuideTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  syncGuideOpen.value = true
+  void nextTick(() => syncGuideCloseButton.value?.focus())
+}
+function closeSyncGuide() {
+  syncGuideOpen.value = false
+  void nextTick(() => syncGuideTrigger?.focus())
 }
 async function clearCredential(): Promise<void> {
   if (isDesktop.value) await desktopRequest('token.clear')
@@ -1812,20 +1922,24 @@ function dropImport(event: DragEvent) {
 function fileInputImport(event: Event) {
   const input = event.target as HTMLInputElement
   const files = input.files
-  if (files?.length && !busy.value && !writing) void importMarkdown(readDroppedMarkdown({ files, items: [] } as unknown as DataTransfer, { allowOtherFiles: true }))
+  const targetGroup = input === groupImportFileInput.value ? groupImportTarget.value : ''
+  if (files?.length && !busy.value && !writing) void importMarkdown(readDroppedMarkdown({ files, items: [] } as unknown as DataTransfer, { allowOtherFiles: true }), targetGroup)
   else if (files?.length) error.value = '请等待当前操作完成后再导入。'
+  groupImportTarget.value = ''
   input.value = ''
 }
 
 /** Native desktop picker retains the Markdown directory for relative images and supports .txt & read-only documents. */
-async function chooseImportFiles() {
+async function chooseImportFiles(targetGroup = '') {
   if (busy.value || writing) { error.value = '请等待当前操作完成后再导入。'; return }
-  if (!isDesktop.value) { importFileInput.value?.click(); return }
+  groupImportTarget.value = targetGroup
+  if (!isDesktop.value) { (targetGroup ? groupImportFileInput.value : importFileInput.value)?.click(); return }
   try {
     const files = await pickDesktopImportFiles()
     if (files === null) throw new Error('无法打开桌面文件选择器，请重试。')
-    if (files.length) await importMarkdown(readDroppedMarkdown({ files, items: [] } as unknown as DataTransfer, { allowOtherFiles: true }))
+    if (files.length) await importMarkdown(readDroppedMarkdown({ files, items: [] } as unknown as DataTransfer, { allowOtherFiles: true }), targetGroup)
   } catch (e) { error.value = e instanceof Error ? e.message : '无法打开文件，请重试。' }
+  finally { groupImportTarget.value = '' }
 }
 
 /** Native desktop folder picker retains real directories for .md, .txt, images, and read-only documents. */
@@ -1833,9 +1947,16 @@ async function chooseImportFolder() {
   if (busy.value || writing) { error.value = '请等待当前操作完成后再导入。'; return }
   if (!isDesktop.value) { importFolderInput.value?.click(); return }
   try {
-    const files = await pickDesktopImportFolder()
-    if (files === null) throw new Error('无法打开桌面文件夹选择器，请重试。')
-    if (files.length) await importMarkdown(readDroppedMarkdown({ files, items: [] } as unknown as DataTransfer, { allowOtherFiles: true }))
+    const picked = await pickDesktopImportFolder()
+    if (picked === null) return
+    if (!picked.files.length) {
+      const extra = picked.skipped.length ? `；另有 ${picked.skipped.length} 个文件类型不受支持` : ''
+      throw new Error(`所选文件夹为空，或其中没有可导入的 Markdown、TXT 或支持的外部文档${extra}。`)
+    }
+    const result = readDroppedMarkdown({ files: picked.files, items: [] } as unknown as DataTransfer, { allowOtherFiles: true })
+    result.skipped.push(...picked.skipped)
+    if (picked.emptyFolders.length) result.emptyFolders = picked.emptyFolders
+    await importMarkdown(result)
   } catch (e) { error.value = e instanceof Error ? e.message : '无法打开文件夹，请重试。' }
 }
 function importedImageMime(path: string): string {
@@ -1988,9 +2109,10 @@ async function repairCurrentImages(reading: Promise<DroppedMarkdownResult>, sele
   if (success) importing.value = false
 }
 
-async function importMarkdown(reading: Promise<DroppedMarkdownResult>) {
+async function importMarkdown(reading: Promise<DroppedMarkdownResult>, targetGroupPath = '') {
   if (busy.value || writing || !saveDraft()) { error.value = '请等待当前操作完成后再导入。'; return }
   const destination = selectedBook.value && selectedBook.value.kind !== 'page' ? selectedBook.value : null
+  const requestedGroup = destination ? targetGroupPath.trim() : ''
   const targetCabinet = activeCabinet.value || 'general'
   clearMessages()
   const success = await run(async () => {
@@ -1998,18 +2120,68 @@ async function importMarkdown(reading: Promise<DroppedMarkdownResult>) {
     const droppedDocs = result.documents || []
     const beforeBooks = localBooks.value
     const beforeChapters = localChapters.value
+    const beforeDrafts = bookDescriptionDrafts.value
     const addedBooks: ShelfBook[] = []
     const addedChapters: Chapter[] = []
     const sourceFiles: Array<{ file: DroppedMarkdownResult['files'][number]; chapter: Chapter; assetBookId: string | null }> = []
     const staged = new Map<string, NoteAttachment>()
     const stagedDocs: StoredDocumentFile[] = []
     const known = new Map<string, string>()
+    const skippedDuplicates: string[] = []
+    const emptyFolders: string[] = []
+    const destinationAddedIds: string[] = []
+    const destinationGroups = new Map<string, string>()
+    const destinationMeta = new Map<string, string>()
+    const destinationIds = new Set<string>()
+    const destinationPaths = new Set<string>()
+    if (destination) {
+      for (const chapter of chapters.value) if (chapter.bookId === destination.id) {
+        destinationIds.add(chapter.id)
+        const path = decodeEncodedChapterPath(chapter.id)
+        if (path) destinationPaths.add(path.toLocaleLowerCase())
+      }
+      for (const chapter of beforeChapters) if (chapter.bookId === destination.id) {
+        destinationIds.add(chapter.id)
+        const path = decodeEncodedChapterPath(chapter.id)
+        if (path) destinationPaths.add(path.toLocaleLowerCase())
+      }
+      for (const group of bookChapterGroups(destination)) { destinationGroups.set(group.path, group.title); destinationMeta.set(group.path, group.title) }
+      for (const chapter of [...chapters.value, ...beforeChapters]) {
+        if (chapter.bookId !== destination.id) continue
+        const info = chapterDisplayInfo(chapter)
+        if (info.groupName && !destinationGroups.has(info.groupName)) destinationGroups.set(info.groupName, info.groupName)
+      }
+      if (requestedGroup) destinationGroups.set(requestedGroup, destinationGroups.get(requestedGroup) || requestedGroup)
+    }
     // A separately dropped Typora .assets folder is not an empty notebook.
     const importFolders = result.folders.filter(folder => {
       if (result.files.some(file => file.path.startsWith(`${folder}/`)) || droppedDocs.some(doc => doc.path.startsWith(`${folder}/`))) return true
       const isResourceFolder = /\.assets$/i.test(folder) || result.images.some(image => image.path.startsWith(`${folder}/`)) || result.skipped.some(item => item.path.startsWith(`${folder}/`) && /\.(?:png|jpe?g|gif|webp)$/i.test(item.path))
       return !isResourceFolder
     })
+    const folderEntriesFor = (folder: string) => [
+      ...result.files
+        .filter(item => item.path.startsWith(`${folder}/`))
+        .map(file => ({ kind: 'text' as const, relative: file.path.slice(folder.length + 1), file })),
+      ...droppedDocs
+        .filter(item => item.path.startsWith(`${folder}/`))
+        .map(doc => ({ kind: 'doc' as const, relative: doc.path.slice(folder.length + 1), doc }))
+    ]
+    // Inside a notebook, each dropped top-level folder is a chapter group.
+    // Keep every nested relative path so deeper folders retain their order.
+    if (destination) {
+      for (const folder of result.emptyFolders || []) if (!emptyFolders.includes(folder)) emptyFolders.push(folder)
+      const collisions: string[] = []
+      for (const folder of importFolders) {
+        const groupName = safeImportedGroupName(folder)
+        if (!folderEntriesFor(folder).length) { emptyFolders.push(folder); continue }
+        if (destinationGroups.has(groupName)) collisions.push(groupName)
+      }
+      if (collisions.length && !window.confirm(`当前笔记本已有同名文件夹：${collisions.join('、')}。\n\n继续导入会合并到已有文件夹；同名章节会跳过，不会覆盖原有内容。是否继续？`)) {
+        notice.value = '已取消文件夹导入，原有笔记未改变。'
+        return
+      }
+    }
     const createdCabinetBooks = new Map<string, string[]>()
     const createdCabinetIds: string[] = []
     const importAsCabinet = folderImportMode.value === 'cabinet' && !destination
@@ -2019,17 +2191,28 @@ async function importMarkdown(reading: Promise<DroppedMarkdownResult>) {
       entries: Array<
         | { kind: 'text'; relative: string; file: DroppedMarkdownResult['files'][number] }
         | { kind: 'doc'; relative: string; doc: NonNullable<DroppedMarkdownResult['documents']>[number] }
-      >
+      >,
+      options: { appendToExisting?: boolean; titleRoot?: string } = {}
     ) => {
       entries.sort((a, b) => compareImportedPaths(a.relative, b.relative))
       const folderOrder: string[] = []
       for (const entry of entries) {
+        const displayPath = options.titleRoot && entry.relative.startsWith(`${options.titleRoot}/`)
+          ? entry.relative.slice(options.titleRoot.length + 1)
+          : entry.relative
         const pathTitle = safeImportedTitle(entry.relative)
+        const displayPathTitle = safeImportedTitle(displayPath)
+        const pathKey = pathTitle.toLocaleLowerCase()
+        const cid = chapterIdFromTitle(safeEncodedTitleForId(pathTitle))
+        if (options.appendToExisting && (destinationPaths.has(pathKey) || destinationIds.has(cid))) {
+          skippedDuplicates.push(entry.relative)
+          continue
+        }
+        if (options.appendToExisting) destinationPaths.add(pathKey)
         if (entry.kind === 'text') {
           const displayTitle = entry.file.ext === 'txt'
-            ? pathTitle
-            : extractMarkdownTitle(entry.file.content, pathTitle)
-          const cid = chapterIdFromTitle(safeEncodedTitleForId(pathTitle))
+            ? displayPathTitle
+            : extractMarkdownTitle(entry.file.content, displayPathTitle)
           const chapter: Chapter = { bookId: book.id, id: cid, title: displayTitle, content: entry.file.content, sha: '', ...(entry.file.ext === 'txt' ? { ext: 'txt' } : {}) }
           addedChapters.push(chapter)
           folderOrder.push(cid)
@@ -2037,30 +2220,21 @@ async function importMarkdown(reading: Promise<DroppedMarkdownResult>) {
         } else {
           const filePath = newDocumentPath(book.id, entry.doc.ext)
           stagedDocs.push({ path: filePath, bytes: entry.doc.bytes })
-          const cid = chapterIdFromTitle(safeEncodedTitleForId(pathTitle))
-          const chapter: Chapter = { bookId: book.id, id: cid, title: pathTitle, content: '', sha: '', ext: entry.doc.ext, filePath, fileName: displayFileName(pathTitle, entry.doc.ext), fileSize: entry.doc.bytes.length }
+          const chapter: Chapter = { bookId: book.id, id: cid, title: displayPathTitle, content: '', sha: '', ext: entry.doc.ext, filePath, fileName: displayFileName(displayPathTitle, entry.doc.ext), fileSize: entry.doc.bytes.length }
           addedChapters.push(chapter)
           folderOrder.push(cid)
         }
       }
-      if (folderOrder.length > 0 && folderOrder.length <= 999) {
+      if (!options.appendToExisting && folderOrder.length > 0 && folderOrder.length <= 999) {
         book.chapterOrder = folderOrder
       }
-      addedBooks.push(book)
+      if (!options.appendToExisting) addedBooks.push(book)
+      return folderOrder
     }
 
     for (const folder of importFolders) {
-      const folderEntries: Array<
-        | { kind: 'text'; relative: string; file: DroppedMarkdownResult['files'][number] }
-        | { kind: 'doc'; relative: string; doc: NonNullable<DroppedMarkdownResult['documents']>[number] }
-      > = [
-        ...result.files
-          .filter(item => item.path.startsWith(`${folder}/`))
-          .map(file => ({ kind: 'text' as const, relative: file.path.slice(folder.length + 1), file })),
-        ...droppedDocs
-          .filter(item => item.path.startsWith(`${folder}/`))
-          .map(doc => ({ kind: 'doc' as const, relative: doc.path.slice(folder.length + 1), doc }))
-      ]
+      const folderEntries = folderEntriesFor(folder)
+      if (destination && !folderEntries.length) continue
       if (importAsCabinet) {
         const cabId = catalog.create(safeImportedTitle(folder))
         createdCabinetIds.push(cabId)
@@ -2111,6 +2285,15 @@ async function importMarkdown(reading: Promise<DroppedMarkdownResult>) {
           }
         }
         createdCabinetBooks.set(cabId, cabBookIds)
+      } else if (destination) {
+        const groupName = safeImportedGroupName(folder)
+        destinationGroups.set(groupName, destinationGroups.get(groupName) || groupName)
+        destinationMeta.set(groupName, destinationMeta.get(groupName) || groupName)
+        const ids = appendEntriesToBook(destination, folderEntries.map(entry => ({
+          ...entry,
+          relative: `${groupName}/${entry.relative}`
+        })), { appendToExisting: true, titleRoot: groupName })
+        destinationAddedIds.push(...ids)
       } else {
         const book: ShelfBook = { id: newId(), title: safeImportedTitle(folder), sha: '' }
         appendEntriesToBook(book, folderEntries)
@@ -2121,11 +2304,17 @@ async function importMarkdown(reading: Promise<DroppedMarkdownResult>) {
       .sort((a, b) => compareImportedPaths(a.path, b.path))
     for (const file of looseTextFiles) {
       const pathTitle = safeImportedTitle(file.name)
+      const logicalPath = requestedGroup ? `${requestedGroup}/${pathTitle}` : pathTitle
+      const pathKey = logicalPath.toLocaleLowerCase()
       const displayTitle = file.ext === 'txt' ? pathTitle : extractMarkdownTitle(file.content, pathTitle)
       const extProp = file.ext === 'txt' ? { ext: 'txt' as const } : {}
       if (destination) {
-        const chapter: Chapter = { bookId: destination.id, id: chapterIdFromTitle(pathTitle), title: displayTitle, content: file.content, sha: '', ...extProp }
+        const id = chapterIdFromTitle(safeEncodedTitleForId(logicalPath))
+        if (destinationPaths.has(pathKey) || destinationIds.has(id)) { skippedDuplicates.push(file.name); continue }
+        destinationPaths.add(pathKey)
+        const chapter: Chapter = { bookId: destination.id, id, title: displayTitle, content: file.content, sha: '', ...extProp }
         addedChapters.push(chapter)
+        destinationAddedIds.push(id)
         if (file.ext !== 'txt') sourceFiles.push({ file, chapter, assetBookId: destination.id })
       } else {
         const id = pageIdFromTitle(pathTitle)
@@ -2142,10 +2331,16 @@ async function importMarkdown(reading: Promise<DroppedMarkdownResult>) {
     for (const doc of looseDocs) {
       const title = safeImportedTitle(doc.name)
       if (destination) {
+        const logicalPath = requestedGroup ? `${requestedGroup}/${title}` : title
+        const pathKey = logicalPath.toLocaleLowerCase()
+        const id = chapterIdFromTitle(safeEncodedTitleForId(logicalPath))
+        if (destinationPaths.has(pathKey) || destinationIds.has(id)) { skippedDuplicates.push(doc.name); continue }
+        destinationPaths.add(pathKey)
         const filePath = newDocumentPath(destination.id, doc.ext)
         stagedDocs.push({ path: filePath, bytes: doc.bytes })
-        const chapter: Chapter = { bookId: destination.id, id: chapterIdFromTitle(title), title, content: '', sha: '', ext: doc.ext, filePath, fileName: displayFileName(title, doc.ext), fileSize: doc.bytes.length }
+        const chapter: Chapter = { bookId: destination.id, id, title, content: '', sha: '', ext: doc.ext, filePath, fileName: displayFileName(title, doc.ext), fileSize: doc.bytes.length }
         addedChapters.push(chapter)
+        destinationAddedIds.push(id)
       } else {
         const id = pageIdFromTitle(title)
         const filePath = newDocumentPath(null, doc.ext)
@@ -2156,7 +2351,15 @@ async function importMarkdown(reading: Promise<DroppedMarkdownResult>) {
         addedChapters.push(chapter)
       }
     }
-    if (!addedBooks.length && !addedChapters.length) throw new Error('没有可导入的支持文件或文件夹（支持 Markdown、TXT、PDF、Word、PPT、Excel 等）。')
+    if (destination && requestedGroup) {
+      destinationGroups.set(requestedGroup, destinationGroups.get(requestedGroup) || requestedGroup)
+      destinationMeta.set(requestedGroup, destinationMeta.get(requestedGroup) || requestedGroup)
+    }
+    if (!addedBooks.length && !addedChapters.length) {
+      throw new Error(emptyFolders.length
+        ? `所选文件夹中没有可导入的 Markdown、TXT 或支持的外部文档：${emptyFolders.join('、')}。`
+        : '没有可导入的支持文件或文件夹（支持 Markdown、TXT、PDF、Word、PPT、Excel 等）。')
+    }
     let unmatched = 0
     for (const { file, chapter, assetBookId } of sourceFiles) {
       const prepared = prepareImportedImages(file, assetBookId, result.images, staged, known)
@@ -2167,7 +2370,27 @@ async function importMarkdown(reading: Promise<DroppedMarkdownResult>) {
     // they are immutable and never overwrite any existing user data.
     for (const image of staged.values()) await putAttachment(initialRepository, image)
     for (const doc of stagedDocs) await putDocumentFile(initialRepository, doc)
-    localBooks.value = [...beforeBooks, ...addedBooks]
+    let destinationBook: ShelfBook | null = null
+    if (destination && (destinationAddedIds.length || destinationMeta.size)) {
+      const current = bookDescriptionDrafts.value[destination.id]
+      const baseOrder = current?.chapterOrder ?? destination.chapterOrder ?? chapters.value.map(chapter => chapter.id)
+      const nextOrder = validateChapterOrder([...baseOrder.filter(id => !destinationAddedIds.includes(id)), ...destinationAddedIds])
+      const nextGroups = validateChapterGroups([...destinationMeta.entries()].map(([path, title]) => ({ path, title })))
+      destinationBook = { ...destination, chapterOrder: nextOrder, chapterGroups: nextGroups }
+      if (!destination.sha) {
+        localBooks.value = beforeBooks.map(book => book.id === destination.id ? destinationBook! : book)
+      } else {
+        const base = current?.base || { ...destination }
+        if (typeof base.indexContent !== 'string') throw new Error('本机缺少原始笔记本内容，请先点击恢复再导入文件夹。')
+        bookDescriptionDrafts.value = {
+          ...bookDescriptionDrafts.value,
+          [destination.id]: { base, description: current?.description ?? destination.description ?? '', chapterOrder: nextOrder, chapterGroups: nextGroups, ...(current?.title ? { title: current.title } : {}) }
+        }
+      }
+    }
+    if (!destinationBook || destinationBook.sha) localBooks.value = [...beforeBooks, ...addedBooks]
+    // A local destination notebook was already replaced in beforeBooks with
+    // its merged order and group metadata above.
     localChapters.value = [...beforeChapters, ...addedChapters]
     try {
       persistLocal()
@@ -2181,19 +2404,31 @@ async function importMarkdown(reading: Promise<DroppedMarkdownResult>) {
       const remainingBookIds = addedBooks.map(book => book.id).filter(id => !assignedToNewCab.has(id))
       if (remainingBookIds.length) catalog.moveMany(remainingBookIds, targetCabinet)
     } catch (e) {
-      localBooks.value = beforeBooks; localChapters.value = beforeChapters
+      localBooks.value = beforeBooks; localChapters.value = beforeChapters; bookDescriptionDrafts.value = beforeDrafts
       for (const cabId of createdCabinetIds) { try { catalog.remove(cabId) } catch { /* ignore */ } }
       try { persistLocal() } catch { throw new Error('导入未完成，本地保存失败，请检查存储空间。') }
       throw e
     }
-    books.value = [...books.value, ...addedBooks]
+    books.value = destinationBook
+      ? books.value.map(book => book.id === destinationBook!.id ? destinationBook! : book)
+      : [...books.value, ...addedBooks]
+    if (destinationBook && selectedBook.value?.id === destinationBook.id) selectedBook.value = destinationBook
     if (destination && selectedBook.value?.id === destination.id) chapters.value = [...chapters.value, ...addedChapters.filter(chapter => chapter.bookId === destination.id)]
     localMutationVersion++
     const unresolved = result.localResources.length + unmatched
-    const extra = [result.skipped.length ? `${result.skipped.length} 项不支持或无法读取，已跳过` : '', unresolved ? `${unresolved} 处相对图片或链接未随文件导入（可打开文档后一键补齐图片）` : ''].filter(Boolean).join('；')
+    const ambiguous = result.skipped.filter(item => item.reason === 'ambiguous').length
+    const extra = [
+      result.skipped.length ? `${result.skipped.length} 项不支持或无法读取，已跳过` : '',
+      skippedDuplicates.length ? `${skippedDuplicates.length} 篇同名或已存在章节已跳过，原内容未覆盖` : '',
+      emptyFolders.length ? `${emptyFolders.length} 个空文件夹未导入` : '',
+      ambiguous ? `${ambiguous} 处图片重名，未自动匹配，原文已保留` : '',
+      unresolved ? `${unresolved} 处相对图片或链接未随文件导入（可打开文档后一键补齐图片）` : ''
+    ].filter(Boolean).join('；')
     const docHint = stagedDocs.length ? `（其中 ${stagedDocs.length} 个外部文档为只读查看）` : ''
     const cabHint = createdCabinetIds.length ? `${createdCabinetIds.length} 个书柜、` : ''
-    notice.value = `已导入 ${cabHint}${addedBooks.length} 项书本/书页、${addedChapters.filter(item => !isPageBookId(item.bookId)).length} 篇章节、${staged.size} 张图片到本机${docHint}。${extra ? ` ${extra}。` : ''}`
+    const where = destinationBook ? `到“${destinationBook.title}”` : '到本机'
+    const booksText = addedBooks.length ? `${cabHint}${addedBooks.length} 项书本/书页、` : ''
+    notice.value = `已导入 ${booksText}${addedChapters.filter(item => !isPageBookId(item.bookId)).length} 篇章节、${staged.size} 张图片${where}${docHint}。${extra ? ` ${extra}。` : ''}`
     if (autoSave.value) {
       for (const cabId of createdCabinetIds) autoCabinets.add(cabId)
       for (const book of addedBooks) if (book.kind !== 'page') autoBooks.add(book.id)
@@ -2377,10 +2612,16 @@ async function refreshImageUrls() {
     let url = next.get(ref.path) || previous.get(ref.path)
     if (!url) {
       try {
-        const image = await localOrRemoteImage(ref.path)
-        if (!image) { failed = true; continue }
-        url = URL.createObjectURL(new Blob([image.bytes], { type: attachmentMime(image.path) }))
-        created.push(url)
+        // Desktop images are immutable files. Loading them through the
+        // private host lets Chromium stream and cache the bytes instead of
+        // copying base64 strings through the native message channel.
+        url = await getAttachmentUrl(initialRepository, ref.path)
+        if (!url) {
+          const image = await localOrRemoteImage(ref.path)
+          if (!image) { failed = true; continue }
+          url = URL.createObjectURL(new Blob([image.bytes], { type: attachmentMime(image.path) }))
+          created.push(url)
+        }
       } catch { failed = true; continue }
     }
     next.set(ref.path, url)
@@ -2390,7 +2631,7 @@ async function refreshImageUrls() {
   imageUrls.value = Object.fromEntries(refs.flatMap(ref => next.has(ref.path) ? [[ref.src, next.get(ref.path)!]] : []))
   imageWarning.value = failed ? '部分图片附件暂不可用；请连接仓库并恢复，或检查本地存储。' : ''
   await nextTick()
-  for (const [path, url] of previous) if (next.get(path) !== url) URL.revokeObjectURL(url)
+  for (const [path, url] of previous) if (next.get(path) !== url && /^blob:/i.test(url)) URL.revokeObjectURL(url)
 }
 let imageRefreshTimer: ReturnType<typeof setTimeout> | undefined
 watch([selectedChapter, content, connected], () => {
@@ -2477,7 +2718,7 @@ function mergeBooks(remoteBooks: ShelfBook[], useSnapshot: boolean): ShelfBook[]
   }
   return merged.map(book => {
     const draft = bookDescriptionDrafts.value[book.id]
-    return draft ? { ...book, ...(draft.title ? { title: draft.title } : {}), description: draft.description, ...(draft.chapterOrder ? { chapterOrder: draft.chapterOrder } : {}) } : book
+    return draft ? { ...book, ...(draft.title ? { title: draft.title } : {}), description: draft.description, ...(draft.chapterOrder ? { chapterOrder: draft.chapterOrder } : {}), ...(draft.chapterGroups ? { chapterGroups: draft.chapterGroups } : {}) } : book
   })
 }
 function openCabinet(id = '') {
@@ -2574,6 +2815,21 @@ function beginChapterRename(chapter: Chapter) {
     input?.select()
   })
 }
+function beginGroupRename(path: string) {
+  if (busy.value || writing || !selectedBook.value) return
+  if (!saveDraft()) return
+  const group = bookChapterGroups(selectedBook.value).find(item => item.path === path)
+  clearMessages()
+  window.getSelection?.()?.removeAllRanges()
+  renamingItem.value = { kind: 'group', path }
+  renamingItemName.value = group?.title || path
+  renameItemError.value = ''
+  void nextTick(() => {
+    const input = document.getElementById('rename-item-name') as HTMLInputElement | null
+    input?.focus()
+    input?.select()
+  })
+}
 function saveItemRename() {
   const target = renamingItem.value
   if (!target || busy.value || writing) return
@@ -2583,6 +2839,24 @@ function saveItemRename() {
 
   try {
     assertLocalMetadataWritable(localMetadataDamaged)
+    if (target.kind === 'group') {
+      const book = selectedBook.value
+      if (!book) { renameItemError.value = '笔记本已关闭，请重新打开。'; return }
+      const groups = bookChapterGroups(book)
+      if (!groups.some(group => group.path === target.path)) {
+        // Imported folders are derived from chapter IDs and may not have a
+        // metadata entry yet. Add one before applying the new title.
+        groups.push({ path: target.path, title: target.path })
+      }
+      if (groups.some(group => group.path !== target.path && group.title === nextTitle)) {
+        renameItemError.value = '已经有同名文件夹，请换一个名称。'; return
+      }
+      updateBookGroups(book, groups.map(group => group.path === target.path ? { ...group, title: nextTitle } : group))
+      renamingItem.value = null
+      renameItemError.value = ''
+      notice.value = '文件夹名称已保存在本机，可随笔记本信息同步。'
+      return
+    }
     if (target.kind === 'book' && target.book.kind !== 'page') {
       const book = target.book
       if (nextTitle === book.title) { renamingItem.value = null; return }
@@ -2597,9 +2871,10 @@ function saveItemRename() {
         if (typeof base.indexContent !== 'string') { renameItemError.value = '本机缺少原始笔记本内容，请先点击恢复再重命名。'; return }
         const description = current?.description ?? book.description ?? ''
         const chapterOrder = current?.chapterOrder
+        const chapterGroups = current?.chapterGroups
         const next = { ...bookDescriptionDrafts.value }
-        if (nextTitle === base.title && description === (base.description || '') && (!chapterOrder || sameChapterOrder(chapterOrder, base.chapterOrder))) delete next[book.id]
-        else next[book.id] = { base, description, ...(chapterOrder ? { chapterOrder } : {}), ...(nextTitle !== base.title ? { title: nextTitle } : {}) }
+        if (nextTitle === base.title && description === (base.description || '') && (!chapterOrder || sameChapterOrder(chapterOrder, base.chapterOrder)) && (!chapterGroups || sameChapterGroups(chapterGroups, base.chapterGroups))) delete next[book.id]
+        else next[book.id] = { base, description, ...(chapterOrder ? { chapterOrder } : {}), ...(chapterGroups ? { chapterGroups } : {}), ...(nextTitle !== base.title ? { title: nextTitle } : {}) }
         bookDescriptionDrafts.value = next
       }
       try { persistLocal() } catch (e) { localBooks.value = oldBooks; bookDescriptionDrafts.value = oldDrafts; renameItemError.value = message(e); return }
@@ -2948,9 +3223,10 @@ function saveDescription() {
     if (typeof base.indexContent !== 'string') { error.value = '本机缺少原始笔记本内容，请先点击恢复再修改简介。'; return }
     const next = { ...bookDescriptionDrafts.value }
     const chapterOrder = current?.chapterOrder
+    const chapterGroups = current?.chapterGroups
     const title = current?.title
-    if (description === (base.description || '') && (!chapterOrder || sameChapterOrder(chapterOrder, base.chapterOrder)) && (!title || title === base.title)) delete next[book.id]
-    else next[book.id] = { base, description, ...(chapterOrder ? { chapterOrder } : {}), ...(title ? { title } : {}) }
+    if (description === (base.description || '') && (!chapterOrder || sameChapterOrder(chapterOrder, base.chapterOrder)) && (!chapterGroups || sameChapterGroups(chapterGroups, base.chapterGroups)) && (!title || title === base.title)) delete next[book.id]
+    else next[book.id] = { base, description, ...(chapterOrder ? { chapterOrder } : {}), ...(chapterGroups ? { chapterGroups } : {}), ...(title ? { title } : {}) }
     bookDescriptionDrafts.value = next
   }
   try { persistLocal() } catch (e) { localBooks.value = oldBooks; bookDescriptionDrafts.value = oldDrafts; error.value = message(e); return }
@@ -3023,9 +3299,10 @@ function reorderChapters(ids: string[]) {
     if (typeof base.indexContent !== 'string') { error.value = '本机缺少原始笔记本内容，请先点击恢复再调整顺序。'; return }
     const description = current?.description ?? book.description ?? ''
     const title = current?.title
+    const chapterGroups = current?.chapterGroups
     const next = { ...bookDescriptionDrafts.value }
-    if (sameChapterOrder(order, base.chapterOrder) && description === (base.description || '') && (!title || title === base.title)) delete next[book.id]
-    else next[book.id] = { base, description, chapterOrder: order, ...(title ? { title } : {}) }
+    if (sameChapterOrder(order, base.chapterOrder) && description === (base.description || '') && (!chapterGroups || sameChapterGroups(chapterGroups, base.chapterGroups)) && (!title || title === base.title)) delete next[book.id]
+    else next[book.id] = { base, description, chapterOrder: order, ...(chapterGroups ? { chapterGroups } : {}), ...(title ? { title } : {}) }
     bookDescriptionDrafts.value = next
   }
   try { persistLocal() } catch (e) { localBooks.value = oldBooks; bookDescriptionDrafts.value = oldDrafts; error.value = message(e); return }
@@ -3036,6 +3313,57 @@ function reorderChapters(ids: string[]) {
   notice.value = '章节顺序已保存在本机；同步笔记本信息后可在其他设备恢复。'
   if (autoSave.value && (!book.sha || bookDescriptionDrafts.value[book.id])) { autoBooks.add(book.id); scheduleAuto() }
 }
+function bookChapterGroups(book: Notebook): ChapterGroupMeta[] {
+  return bookDescriptionDrafts.value[book.id]?.chapterGroups ?? book.chapterGroups ?? []
+}
+function sameChapterGroups(left: readonly ChapterGroupMeta[] | undefined, right: readonly ChapterGroupMeta[] | undefined): boolean {
+  const a = left || [], b = right || []
+  return a.length === b.length && a.every((group, index) => group.path === b[index].path && group.title === b[index].title)
+}
+function safeImportedGroupName(name: string): string {
+  const clean = (name || '').replace(/[\r\n]/g, ' ').trim() || '新建文件夹'
+  let out = ''
+  for (const character of clean) {
+    if (new TextEncoder().encode(out + character).length > 120) break
+    out += character
+  }
+  return out.trim() || '新建文件夹'
+}
+function updateBookGroups(book: Notebook, groups: readonly ChapterGroupMeta[]): void {
+  const validated = validateChapterGroups(groups)
+  if (sameChapterGroups(bookChapterGroups(book), validated)) return
+  const beforeBooks = localBooks.value
+  const beforeDrafts = bookDescriptionDrafts.value
+  try {
+    if (!book.sha) {
+      localBooks.value = localBooks.value.map(item => item.id === book.id ? { ...item, chapterGroups: validated } : item)
+    } else {
+      const current = bookDescriptionDrafts.value[book.id]
+      const base = current?.base || { ...book }
+      if (typeof base.indexContent !== 'string') throw new Error('本机缺少原始笔记本内容，请先点击恢复再修改文件夹。')
+      const description = current?.description ?? book.description ?? ''
+      const chapterOrder = current?.chapterOrder
+      const title = current?.title
+      const baseGroups = base.chapterGroups || []
+      const next = { ...bookDescriptionDrafts.value }
+      if (sameChapterGroups(validated, baseGroups) && description === (base.description || '') &&
+          (!chapterOrder || sameChapterOrder(chapterOrder, base.chapterOrder)) && (!title || title === base.title)) delete next[book.id]
+      else next[book.id] = { base, description, ...(chapterOrder ? { chapterOrder } : {}), chapterGroups: validated, ...(title ? { title } : {}) }
+      bookDescriptionDrafts.value = next
+    }
+    persistLocal()
+  } catch (error) {
+    localBooks.value = beforeBooks
+    bookDescriptionDrafts.value = beforeDrafts
+    try { persistLocal() } catch { /* Original data is still in memory. */ }
+    throw error
+  }
+  books.value = books.value.map(item => item.id === book.id ? { ...item, chapterGroups: validated } : item)
+  if (selectedBook.value?.id === book.id) selectedBook.value = { ...selectedBook.value, chapterGroups: validated }
+  localMutationVersion++
+  if (autoSave.value) { autoBooks.add(book.id); scheduleAuto() }
+}
+
 async function openBook(book: Notebook) {
   if (!saveDraft()) return
   saveReadingPosition()
@@ -3095,23 +3423,31 @@ function openChapter(chapter: Chapter) {
 }
 async function refresh() {
   transferIndicator.dismissCompletion()
-  if (!connected.value) { error.value = '请先连接 GitHub 仓库，再恢复笔记。'; goToConnection(); return false }
+  const source = restoreRepository.value
+  if (!initialRepository || (source === initialRepository && !connected.value)) { error.value = '请先连接默认恢复仓库。'; goToConnection(); return false }
+  if (source !== initialRepository) {
+    try {
+      const pending = await pendingCountFor(source)
+      const uninitialized = await getSecondaryJournal().needsBootstrap(source)
+      if ((pending || uninitialized) && !window.confirm(`所选恢复仓库 ${parseRepository(source).slug} ${uninitialized ? '尚未完成首次同步' : `还有 ${pending} 项待同步或冲突`}，内容可能不是最新版本。仍要从该仓库恢复吗？本地草稿会保留。`)) return false
+    } catch { error.value = '无法确认恢复仓库的同步状态，请检查本机存储。'; return false }
+  }
   if (!saveDraft()) return false
   if (writing) { error.value = '正在同步，请稍候再读取目录。'; return false }
   const request = ++bookRun
   const version = localMutationVersion
   clearMessages()
   clearTimeout(autoTimer)
-  const restored = await run(async () => {
+  const restored = await run(async () => withTargetStore(source, async restoreStore => {
     const transfer = transferIndicator.start('restore')
     transferPercent.value = 6
-    transferDetail.value = '正在连接 GitHub 读取目录…'
+    transferDetail.value = `正在连接 ${parseRepository(source).providerLabel} 读取目录…`
     try {
     const bookId = selectedBook.value?.id
     const chapterId = selectedChapter.value?.id
-    const head = await store.readHead()
+    const head = await restoreStore.readHead()
     transferPercent.value = 14
-    const [remoteBooks, latestCatalog, rawPages] = await Promise.all([store.listNotebooks(), store.readCatalog(false), store.listPages()])
+    const [remoteBooks, latestCatalog, rawPages] = await Promise.all([restoreStore.listNotebooks(), restoreStore.readCatalog(false), restoreStore.listPages()])
     transferPercent.value = 22
     transferDetail.value = `正在恢复书页与 ${remoteBooks.length} 本笔记本…`
     const pages = await Promise.all(rawPages.map(storeRemoteBinaryPage))
@@ -3122,7 +3458,7 @@ async function refresh() {
       while (bookCursor < remoteBooks.length) {
         const idx = bookCursor++
         const book = remoteBooks[idx]
-        const list = await Promise.all((await store.listChapters(book.id)).map(storeRemoteBinaryChapter))
+        const list = await Promise.all((await restoreStore.listChapters(book.id)).map(storeRemoteBinaryChapter))
         allChapters[idx] = [book.id, list] as const
         booksDone++
         transferPercent.value = Math.min(72, 22 + Math.round((booksDone / Math.max(1, remoteBooks.length)) * 50))
@@ -3139,8 +3475,8 @@ async function refresh() {
     let imagesDone = 0
     for (const path of imagePathList) {
       const local = await getAttachment(initialRepository, path)
-      const remote = await store.readAttachment(path)
-      if (local && !sameImageBytes(local.bytes, remote.bytes)) throw new Error('本地和 GitHub 的同名图片内容不同；原有本地图片已保留，请先处理冲突。')
+      const remote = await restoreStore.readAttachment(path)
+      if (local && !sameImageBytes(local.bytes, remote.bytes)) throw new Error('本地和恢复仓库的同名图片内容不同；原有本地图片已保留，请先处理冲突。')
       if (!local) downloadedImages.push(remote)
       imagesDone++
       transferPercent.value = Math.min(92, 72 + Math.round((imagesDone / Math.max(1, imagePathList.length)) * 20))
@@ -3148,15 +3484,15 @@ async function refresh() {
     }
     transferPercent.value = 95
     transferDetail.value = '正在写入本机离线缓存…'
-    if (await store.readHead() !== head) throw new Error('恢复期间 GitHub 内容发生变化，请重新恢复。')
+    if (await restoreStore.readHead() !== head) throw new Error('恢复期间仓库内容发生变化，请重新恢复。')
     if (writing || version !== localMutationVersion) throw new Error('同步期间目录发生变化，请稍后重新读取。')
     await finishAttachmentRestore(downloadedImages, head, {
       put: image => putAttachment(initialRepository, image),
-      readHead: () => store.readHead(),
+      readHead: () => restoreStore.readHead(),
       isCurrent: () => !writing && version === localMutationVersion && request === bookRun && !disposed
     })
-    const complete: RemoteSnapshot = { head, books: remoteBooks, chapters: Object.fromEntries(allChapters), pages, catalog: latestCatalog }
-    try { writeRemoteCache(complete, initialRepository) } catch { throw new Error('无法保存完整的 GitHub 备份到本机；原有缓存和草稿均已保留。') }
+    const complete: RemoteSnapshot = { head, sourceRepository: source, books: remoteBooks, chapters: Object.fromEntries(allChapters), pages, catalog: latestCatalog }
+    try { writeRemoteCache(complete, initialRepository) } catch { throw new Error('无法保存完整的仓库备份到本机；原有缓存和草稿均已保留。') }
     restoredSnapshot.value = complete
     backgroundHead = head
     offlineMode.value = true
@@ -3180,10 +3516,10 @@ async function refresh() {
     }
     transferPercent.value = 100
     transferDetail.value = '已全部保存到本地'
-    notice.value = '已将 GitHub 的笔记恢复到本机，后续将优先从本机瞬间加载；未同步草稿仍保留。'
+    notice.value = `已从 ${parseRepository(source).providerLabel} · ${parseRepository(source).slug} 恢复到本机；未同步草稿仍保留。`
     transferIndicator.success(transfer)
     } catch (e) { transferPercent.value = null; transferDetail.value = ''; transferIndicator.fail(transfer); throw e }
-  })
+  }))
   if (autoSave.value && (autoKeys.size || autoBooks.size || autoCabinets.size || autoMoves.size)) scheduleAuto()
   return restored
 }
@@ -3319,22 +3655,97 @@ async function addChapter() {
     const title = chapterTitle.value.trim()
     if (!title || /[\r\n]/.test(title)) throw new Error('请输入有效的章节名称。')
     const isTxt = newChapterFormat.value === 'txt'
+    const groupPath = newChapterGroup.value.trim()
+    // Imported and newly created folder groups are encoded in the chapter ID;
+    // this is also how the synced Markdown path records its folder.
+    const idSource = groupPath ? `${groupPath}/${title}` : title
     const chapter: Chapter = {
       bookId: book.id,
-      id: isTxt ? chapterIdFromTitle(title) : newId(),
+      id: groupPath || isTxt ? chapterIdFromTitle(safeEncodedTitleForId(idSource)) : newId(),
       title,
       content: isTxt ? '' : `# ${title}\n\n`,
       sha: '',
       ...(isTxt ? { ext: 'txt' } : {})
     }
+    if (chapters.value.some(item => item.bookId === book.id && item.id === chapter.id)) throw new Error('该文件夹中已有同名章节，请换一个名称。')
+    if (groupPath && !bookChapterGroups(book).some(group => group.path === groupPath)) {
+      // A derived imported group gets an explicit metadata entry when the user
+      // starts adding to it, so an empty group stays visible after moves.
+      updateBookGroups(book, [...bookChapterGroups(book), { path: groupPath, title: groupPath }])
+    }
     localChapters.value.push(chapter)
     try { persistLocal() } catch (e) { localChapters.value.pop(); throw e }
     chapters.value = [...chapters.value, chapter]
-    chapterTitle.value = ''; creatingChapter.value = false
+    chapterTitle.value = ''; creatingChapter.value = false; newChapterGroup.value = ''
     openChapter(chapter); view.value = 'edit'
-    notice.value = `本地${isTxt ? '纯文本 (.txt) ' : ''}章节已创建；准备好后点击同步。`
+    notice.value = `本地${isTxt ? '纯文本 (.txt) ' : ''}章节已创建${groupPath ? `并归入“${groupPath}”文件夹` : ''}；准备好后点击同步。`
     if (autoSave.value) { autoKeys.add(chapterKey(chapter)); scheduleAuto() }
   })
+}
+
+async function addChapterGroup() {
+  const book = selectedBook.value
+  if (!book || busy.value || writing) return
+  if (!saveDraft()) return
+  clearMessages()
+  groupError.value = ''
+  await run(async () => {
+    const name = newGroupName.value.trim()
+    if (!name || name.length > 120 || /[\\/\r\n\u0000-\u001f\u007f]/.test(name)) throw new Error('请输入有效的文件夹名称（不能包含斜杠）。')
+    const groups = bookChapterGroups(book)
+    if (groups.some(group => group.path === name || group.title === name)) throw new Error('已经有同名文件夹，请换一个名称。')
+    updateBookGroups(book, [...groups, { path: name, title: name }])
+    newGroupName.value = ''
+    creatingGroup.value = false
+    notice.value = `文件夹“${name}”已创建；可在其中新建或导入章节。`
+  })
+  if (error.value) groupError.value = error.value
+}
+
+function startGroupChapter(path: string) {
+  if (busy.value || writing) return
+  newChapterGroup.value = path
+  creatingChapter.value = true
+  groupError.value = ''
+  void nextTick(() => {
+    const input = document.getElementById('chapter-name') as HTMLInputElement | null
+    input?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    input?.focus()
+  })
+}
+
+function startGroupImport(path: string) {
+  if (busy.value || writing) { error.value = '请等待当前操作完成后再导入。'; return }
+  groupImportTarget.value = path
+  if (!isDesktop.value) { groupImportFileInput.value?.click(); return }
+  void chooseImportFiles(path)
+}
+
+async function deleteChapterGroup(path: string) {
+  const book = selectedBook.value
+  if (!book || busy.value || writing) return
+  const groups = bookChapterGroups(book)
+  const group = groups.find(item => item.path === path)
+  const contained = chapters.value.filter(chapter => chapterDisplayInfo(chapter).groupName === path)
+  if (!contained.length) {
+    if (!window.confirm(`删除空文件夹“${group?.title || path}”？此操作不会删除任何笔记。`)) return
+    try {
+      updateBookGroups(book, groups.filter(item => item.path !== path))
+      notice.value = '空文件夹已删除，笔记本信息已保存在本机。'
+    } catch (e) { error.value = `无法删除文件夹：${message(e)}` }
+    return
+  }
+  const synced = contained.filter(chapter => !!chapter.sha).length
+  const result = await deleteManaged([], contained, {
+    groupNote: `\n\n将同时删除文件夹“${group?.title || path}”及其中的 ${contained.length} 篇章节${synced ? `（其中 ${synced} 篇已同步，会同时从 GitHub 删除）` : '（均仅保存在本机）'}。文件夹内的草稿也会删除，此操作无法撤销。`
+  })
+  if (!result) return
+  const latest = selectedBook.value
+  if (!latest || latest.id !== book.id) return
+  try {
+    updateBookGroups(latest, bookChapterGroups(latest).filter(item => item.path !== path))
+    notice.value = `文件夹“${group?.title || path}”及其中的 ${contained.length} 篇章节已删除。`
+  } catch (e) { error.value = `章节已删除，但文件夹信息未能清理：${message(e)}` }
 }
 async function syncBook() {
   transferIndicator.dismissCompletion()
@@ -3381,7 +3792,7 @@ function updateOfflineAfterCommit(parent: string, head: string, change: {
 }) {
   const previous = restoredSnapshot.value || readRemoteCache(initialRepository)
   if (!previous) return
-  const sameRevision = previous.head === parent && !previous.stale
+  const sameRevision = (previous.sourceRepository || initialRepository) === initialRepository && previous.head === parent && !previous.stale
   const removedBooks = new Set(change.deletedBooks || [])
   const removedChapters = new Set((change.deletedChapters || []).map(chapterKey))
   const books = previous.books.filter(book => !removedBooks.has(book.id)).map(book => ({ ...book }))
@@ -3405,7 +3816,7 @@ function updateOfflineAfterCommit(parent: string, head: string, change: {
     if (index < 0) pages.push(page); else pages[index] = page
   }
   const next: RemoteSnapshot = {
-    head: complete ? head : previous.head, books, chapters: bookChapters, pages,
+    head: complete ? head : previous.head, sourceRepository: complete ? initialRepository : previous.sourceRepository, books, chapters: bookChapters, pages,
     catalog: change.catalog || previous.catalog, ...(complete ? {} : { stale: true })
   }
   try {
@@ -3447,10 +3858,13 @@ async function performBatch(keys: string[], bookIds: string[], cabinetIds: strin
     if (!draft) return []
     const base = draft.base
     const nextTitle = draft.title || base.title
-    const nextIndexContent = draft.title && typeof base.indexContent === 'string'
+    let nextIndexContent = draft.title && typeof base.indexContent === 'string'
       ? writeNotebookIndexTitle(base.indexContent, draft.title)
       : base.indexContent
-    return [{ ...base, title: nextTitle, ...(nextIndexContent !== undefined ? { indexContent: nextIndexContent } : {}), description: draft.description, ...(draft.chapterOrder ? { chapterOrder: draft.chapterOrder } : {}) }]
+    if (nextIndexContent !== undefined && draft.chapterGroups !== undefined) {
+      nextIndexContent = writeNotebookChapterGroups(nextIndexContent, draft.chapterGroups)
+    }
+    return [{ ...base, title: nextTitle, ...(nextIndexContent !== undefined ? { indexContent: nextIndexContent } : {}), description: draft.description, ...(draft.chapterOrder ? { chapterOrder: draft.chapterOrder } : {}), ...(draft.chapterGroups !== undefined ? { chapterGroups: draft.chapterGroups } : {}) }]
   })
   writing = true
   for (const entry of entries) inFlightKeys.add(entry.key)
@@ -3486,7 +3900,7 @@ async function performBatch(keys: string[], bookIds: string[], cabinetIds: strin
     }
     // Freeze the exact bytes before the primary write: an edit made while a
     // network request is in flight belongs to a subsequent synchronization.
-    const submittedBooks = [...newBooks, ...changedBooks].map(book => ({ ...book, ...(book.chapterOrder ? { chapterOrder: [...book.chapterOrder] } : {}) }))
+    const submittedBooks = [...newBooks, ...changedBooks].map(book => ({ ...book, ...(book.chapterOrder ? { chapterOrder: [...book.chapterOrder] } : {}), ...(book.chapterGroups ? { chapterGroups: book.chapterGroups.map(group => ({ ...group })) } : {}) }))
     const submittedChapters = entries.filter(item => !isPageBookId(item.bookId)).map(item => ({ ...item.chapter }))
     const submittedPages = entries.filter(item => isPageBookId(item.bookId)).map(item => ({ ...chapterAsPage(item.chapter) }))
     const submittedCatalog = catalogChange ? JSON.parse(JSON.stringify(catalogChange)) as typeof catalogChange : undefined
@@ -3521,12 +3935,12 @@ async function performBatch(keys: string[], bookIds: string[], cabinetIds: strin
     for (const book of result.books) {
       const submitted = changedBooks.find(item => item.id === book.id)
       const current = nextDescriptions[book.id]
-      if (submitted && current && current.description === submitted.description && (current.title || current.base.title) === submitted.title && current.base.sha === submitted.sha && sameChapterOrder(current.chapterOrder ?? current.base.chapterOrder, submitted.chapterOrder)) delete nextDescriptions[book.id]
-      else if (submitted && current) nextDescriptions[book.id] = { base: book, description: current.description, ...(current.title ? { title: current.title } : {}), ...(current.chapterOrder ? { chapterOrder: current.chapterOrder } : {}) }
+      if (submitted && current && current.description === submitted.description && (current.title || current.base.title) === submitted.title && current.base.sha === submitted.sha && sameChapterOrder(current.chapterOrder ?? current.base.chapterOrder, submitted.chapterOrder) && sameChapterGroups(current.chapterGroups ?? current.base.chapterGroups, submitted.chapterGroups)) delete nextDescriptions[book.id]
+      else if (submitted && current) nextDescriptions[book.id] = { base: book, description: current.description, ...(current.title ? { title: current.title } : {}), ...(current.chapterOrder ? { chapterOrder: current.chapterOrder } : {}), ...(current.chapterGroups ? { chapterGroups: current.chapterGroups } : {}) }
     }
     bookDescriptionDrafts.value = nextDescriptions
-    books.value = books.value.map(book => nextDescriptions[book.id] ? { ...book, ...(nextDescriptions[book.id].title ? { title: nextDescriptions[book.id].title } : {}), description: nextDescriptions[book.id].description, ...(nextDescriptions[book.id].chapterOrder ? { chapterOrder: nextDescriptions[book.id].chapterOrder } : {}) } : book)
-    if (selectedBook.value && nextDescriptions[selectedBook.value.id]) { const pending = nextDescriptions[selectedBook.value.id]; selectedBook.value = { ...selectedBook.value, ...(pending.title ? { title: pending.title } : {}), description: pending.description, ...(pending.chapterOrder ? { chapterOrder: pending.chapterOrder } : {}) } }
+    books.value = books.value.map(book => nextDescriptions[book.id] ? { ...book, ...(nextDescriptions[book.id].title ? { title: nextDescriptions[book.id].title } : {}), description: nextDescriptions[book.id].description, ...(nextDescriptions[book.id].chapterOrder ? { chapterOrder: nextDescriptions[book.id].chapterOrder } : {}), ...(nextDescriptions[book.id].chapterGroups ? { chapterGroups: nextDescriptions[book.id].chapterGroups } : {}) } : book)
+    if (selectedBook.value && nextDescriptions[selectedBook.value.id]) { const pending = nextDescriptions[selectedBook.value.id]; selectedBook.value = { ...selectedBook.value, ...(pending.title ? { title: pending.title } : {}), description: pending.description, ...(pending.chapterOrder ? { chapterOrder: pending.chapterOrder } : {}), ...(pending.chapterGroups ? { chapterGroups: pending.chapterGroups } : {}) } }
     for (const page of result.pages) {
       const index = remotePages.value.findIndex(item => item.id === page.id)
       if (index < 0) remotePages.value = [...remotePages.value, page]
@@ -3591,16 +4005,93 @@ async function syncSelected() {
 
 async function syncSecondaryOnly() {
   if (!connected.value || writing || busy.value) { error.value = '请先连接主仓库并等待当前操作完成。'; return }
+  transferIndicator.dismissCompletion()
   clearMessages()
-  notice.value = '正在核对主仓库并同步其他仓库，笔记较多时可能需要一些时间。'
   const ok = await run(async () => {
-    await ensureSecondaryBootstrap()
-    await retrySecondaryJobs()
-    await reconcileSecondaryRepositories()
-    if (Object.values(additionalRepositoryPendingCounts.value).some(count => count > 0)) throw new Error('部分仓库仍有待同步或冲突，请检查同步设置。')
+    const transfer = transferIndicator.start('sync')
+    try {
+      transferPercent.value = 12
+      transferDetail.value = '正在核对主仓库并同步其他仓库…'
+      await ensureSecondaryBootstrap()
+      transferPercent.value = 42
+      await retrySecondaryJobs()
+      transferPercent.value = 76
+      await reconcileSecondaryRepositories()
+      transferPercent.value = 95
+      if (Object.values(additionalRepositoryPendingCounts.value).some(count => count > 0)) {
+        throw new Error('部分仓库与本机版本存在差异，请在下方选择要保留的版本。')
+      }
+      transferPercent.value = 100
+      transferDetail.value = '所有已绑定仓库已同步一致 ✓'
+      transferIndicator.success(transfer)
+    } catch (e) {
+      transferPercent.value = null
+      transferDetail.value = ''
+      transferIndicator.fail(transfer)
+      throw e
+    }
   })
-  if (ok) notice.value = '各仓库的待同步内容已处理。'
+  if (ok) notice.value = '所有已绑定仓库已同步一致。'
   else notice.value = ''
+}
+
+async function resolveSecondaryConflict(target: string, choice: 'overwrite-remote' | 'use-remote') {
+  if (!connected.value || writing || busy.value) { error.value = '请先等待当前操作完成。'; return }
+  const info = parseRepository(target)
+  transferIndicator.dismissCompletion()
+  clearMessages()
+  if (choice === 'overwrite-remote') {
+    if (!window.confirm(`确定保留当前主仓库/本机版本，并覆盖 ${info.providerLabel} · ${info.slug} 中的冲突文件吗？\n\n覆盖完成后，两个云端仓库的内容将完全一致。`)) return
+    const ok = await run(async () => {
+      const transfer = transferIndicator.start('sync')
+      try {
+        transferPercent.value = 10
+        transferDetail.value = `正在用当前版本覆盖 ${info.providerLabel} · ${info.slug}…`
+        const journal = getSecondaryJournal()
+        const pendingJobs = (await journal.list()).filter(job => job.targets[target] && job.targets[target].status !== 'complete')
+        const total = Math.max(pendingJobs.length, 1)
+        let done = 0
+        for (const job of pendingJobs) {
+          const result = await journal.run(job.id, secondaryTransport(), { target, forceOverwrite: true })
+          recordSecondaryResult(result.targets)
+          if (Object.values(result.targets).every(item => item.status === 'complete')) await journal.clearCompleted(result.id)
+          done += 1
+          transferPercent.value = Math.min(92, Math.round(12 + (done / total) * 80))
+        }
+        await updateSecondaryCounts()
+        if ((additionalRepositoryPendingCounts.value[target] || 0) > 0) {
+          throw new Error(`覆盖 ${info.slug} 未完成，请检查网络连接与该仓库令牌权限。`)
+        }
+        transferPercent.value = 100
+        transferDetail.value = `已用当前版本覆盖 ${info.providerLabel} · ${info.slug} ✓`
+        transferIndicator.success(transfer)
+      } catch (e) {
+        transferPercent.value = null
+        transferDetail.value = ''
+        transferIndicator.fail(transfer)
+        throw e
+      }
+    })
+    if (ok) notice.value = `已保留当前版本并同步覆盖 ${info.providerLabel} · ${info.slug}，现在各仓库内容已一致。`
+    else notice.value = ''
+    return
+  }
+
+  if (!window.confirm(`确定放弃该仓库的待同步任务，改为从 ${info.providerLabel} · ${info.slug} 拉取远端版本到本机吗？\n\n未同步的本机草稿会保留。`)) return
+  transferDetail.value = `正在切换到 ${info.providerLabel} · ${info.slug} 准备拉取…`
+  const cleared = await run(async () => {
+    const journal = getSecondaryJournal()
+    await journal.clearTargetPending(target)
+    await updateSecondaryCounts()
+    const next = { ...additionalRepositoryResults.value }
+    delete next[target]
+    additionalRepositoryResults.value = next
+    restoreRepository.value = saveRestoreRepository(initialRepository, additionalRepositories.value, target)
+  })
+  transferDetail.value = ''
+  if (cleared) {
+    await refresh()
+  }
 }
 
 async function syncFromHeader() {
@@ -3726,16 +4217,16 @@ async function deletePendingSelected() {
   if (autoSave.value && (autoKeys.size || autoBooks.size || autoCabinets.size || autoMoves.size)) scheduleAuto()
 }
 
-async function deleteManaged(wholeBooks: Notebook[], selectedChapters: Chapter[]) {
-  if (localMetadataDamaged) { try { assertLocalMetadataWritable(true) } catch (e) { error.value = message(e) }; return }
-  if (writing || busy.value) { error.value = '正在同步，请稍后再删除。'; return }
-  if (!wholeBooks.length && !selectedChapters.length) { error.value = '请先勾选要删除的内容。'; return }
+async function deleteManaged(wholeBooks: Notebook[], selectedChapters: Chapter[], options: { groupNote?: string } = {}): Promise<boolean> {
+  if (localMetadataDamaged) { try { assertLocalMetadataWritable(true) } catch (e) { error.value = message(e) }; return false }
+  if (writing || busy.value) { error.value = '正在同步，请稍后再删除。'; return false }
+  if (!wholeBooks.length && !selectedChapters.length) { error.value = '请先勾选要删除的内容。'; return false }
   const localIds = new Set(localBooks.value.filter(book => !book.sha).map(book => book.id))
-  if (wholeBooks.some(book => !book.sha && !localIds.has(book.id))) { error.value = '有笔记本来源不明确，请先刷新或处理其本机草稿。'; return }
+  if (wholeBooks.some(book => !book.sha && !localIds.has(book.id))) { error.value = '有笔记本来源不明确，请先刷新或处理其本机草稿。'; return false }
   const remoteBooks = wholeBooks.filter(book => !localIds.has(book.id) && !isPageBookId(book.id))
   const remotePageBooks = wholeBooks.filter(book => !localIds.has(book.id) && isPageBookId(book.id))
   const remoteChapters = selectedChapters.filter(chapter => !!chapter.sha && !wholeBooks.some(book => book.id === chapter.bookId))
-  if ((remoteBooks.length || remotePageBooks.length || remoteChapters.length) && !connected.value) { error.value = '删除已同步内容需要先连接 GitHub。'; goToConnection(); return }
+  if ((remoteBooks.length || remotePageBooks.length || remoteChapters.length) && !connected.value) { error.value = '删除已同步内容需要先连接 GitHub。'; goToConnection(); return false }
   clearTimeout(autoTimer)
   let remotePayload: Array<{ book: Notebook; chapters: Chapter[] }> = []
   let remotePagePayload: Page[] = []
@@ -3747,9 +4238,9 @@ async function deleteManaged(wholeBooks: Notebook[], selectedChapters: Chapter[]
       return page
     }))
   })
-  if (!loaded) { if (autoSave.value) scheduleAuto(); return }
+  if (!loaded) { if (autoSave.value) scheduleAuto(); return false }
   const names = [...wholeBooks.map(book => `整本：${book.title}${localIds.has(book.id) ? '（仅本机）' : `（GitHub 和本机，${remotePayload.find(item => item.book.id === book.id)?.chapters.length ?? 0} 个远程章节）`}`), ...selectedChapters.map(chapter => `章节：${chapter.title}${chapter.sha ? '（GitHub 和本机）' : '（仅本机）'}`)]
-  if (!window.confirm(`确认删除以下内容？\n\n${names.join('\n')}\n\n整本删除会同时删除其中全部章节和本机草稿。标记 GitHub 的内容会从仓库删除；如果远程内容发生变化将拒绝操作。此操作无法撤销。`)) { if (autoSave.value) scheduleAuto(); return }
+  if (!window.confirm(`确认删除以下内容？\n\n${names.join('\n')}\n\n整本删除会同时删除其中全部章节和本机草稿。标记 GitHub 的内容会从仓库删除；如果远程内容发生变化将拒绝操作。此操作无法撤销。${options.groupNote || ''}`)) { if (autoSave.value) scheduleAuto(); return false }
   let remoteSucceeded = false
   const success = await run(async () => {
     writing = true
@@ -3807,6 +4298,7 @@ async function deleteManaged(wholeBooks: Notebook[], selectedChapters: Chapter[]
   })
   if (success) { deleteBookIds.value = []; deleteChapterIds.value = []; notice.value = '已删除所选内容。' }
   if (autoSave.value && (autoKeys.size || autoBooks.size || autoCabinets.size || autoMoves.size)) scheduleAuto()
+  return success
 }
 function scheduleAuto() {
   if (disposed || !autoSave.value || !connected.value || !isHosted.value) return
@@ -3848,7 +4340,9 @@ let backgroundTimer: ReturnType<typeof setTimeout> | undefined
 let backgroundLastCheck = 0
 let backgroundHead = ''
 function scheduleDesktopRemoteCheck() {
-  if (!isDesktop.value || !backgroundReady || disposed) return
+  // Desktop opens local/offline data and stays there. Focus switches must not
+  // trigger GitHub list/HEAD reads; use 「恢复」 or 「同步」 explicitly instead.
+  if (!isHosted.value || !backgroundReady || disposed) return
   if (backgroundRunning) { backgroundRetry = true; return }
   clearTimeout(backgroundTimer)
   // Limit unauthenticated GitHub API traffic while still checking after a quick
@@ -3865,7 +4359,9 @@ async function updateFromRemoteInBackground() {
   backgroundLastCheck = Date.now()
   const version = localMutationVersion
   try {
-    const head = await store.readHead()
+    const snapshotSource = restoredSnapshot.value?.sourceRepository || initialRepository
+    if (snapshotSource !== initialRepository && !additionalRepositories.value.includes(snapshotSource)) return
+    const head = await withTargetStore(snapshotSource, candidate => candidate.readHead())
     if (restoredSnapshot.value) {
       if (head && restoredSnapshot.value.head === head && !restoredSnapshot.value.stale) {
         // Local cache is already at the exact GitHub HEAD — stay 100% local-first with zero network overhead!
@@ -3875,7 +4371,7 @@ async function updateFromRemoteInBackground() {
       }
       if (head && restoredSnapshot.value.head !== head && !restoredSnapshot.value.stale) {
         const old = { ...restoredSnapshot.value, stale: true }
-        try { writeRemoteCache(old, initialRepository); restoredSnapshot.value = old; notice.value = 'GitHub 有新内容；当前优先加载本地缓存，点击「恢复」可拉取最新。' }
+        try { writeRemoteCache(old, initialRepository); restoredSnapshot.value = old; notice.value = `${parseRepository(snapshotSource).providerLabel} 有新内容；当前优先加载本地缓存，点击「恢复」可拉取最新。` }
         catch { error.value = '无法更新离线副本状态，请检查存储空间后点击“恢复”。' }
       }
       // Keep local-first mode active instead of switching to slow per-click GitHub requests!
@@ -3995,12 +4491,9 @@ onMounted(() => {
     if (restoreError) error.value = restoreError
     backgroundReady = loaded
     await credentialReady
-    if (loaded && connected.value) {
-      // First login (no local cache yet): run full initial restore WITH the visible top progress bar!
-      // Already cached locally: quietly check HEAD only, keeping 0ms local-first browsing.
-      if (!restoredSnapshot.value) void refresh()
-      else void updateFromRemoteInBackground()
-    }
+    // Local-first startup: never read GitHub automatically. The offline cache
+    // (or the local collection) opens immediately; pulling newer remote content
+    // is an explicit action through the 「恢复」 button.
   })()
   window.addEventListener('focus', scheduleDesktopRemoteCheck)
   window.addEventListener('scroll', handleWindowScroll, { passive: true })
@@ -4028,13 +4521,14 @@ onBeforeUnmount(() => {
   stopChapterDragScroll()
   imageRefresh++
   clearTimeout(imageRefreshTimer)
-  for (const url of imageObjects.values()) URL.revokeObjectURL(url)
+  for (const url of imageObjects.values()) if (/^blob:/i.test(url)) URL.revokeObjectURL(url)
   imageObjects.clear()
   disposed = true
   headerResizeObserver?.disconnect()
   window.removeEventListener('focus', scheduleDesktopRemoteCheck)
   clearTimeout(backgroundTimer)
   clearTimeout(autoTimer)
+  clearNoticeRailTimers()
   transferIndicator.dispose()
   saveDraft()
   autoSave.value = false
@@ -4068,7 +4562,7 @@ async function openSearchResult(chapter: Chapter) {
 
 <template>
   <div class="desk" :style="{ '--editor-sticky-top': `${editorStickyTop}px` }" @dragover="dragOverImport" @dragleave.self="draggingFiles = false" @drop="dropImport">
-    <header ref="archiveHeader" class="archive-header" :class="{ 'desktop-header': isDesktop, 'has-transfer': transferState.phase !== 'idle' }" @mousedown="dragWindow" @dblclick="maximizeWindow">
+    <header ref="archiveHeader" class="archive-header" :class="{ 'desktop-header': isDesktop, 'has-transfer': topRailPhase !== 'idle' }" @mousedown="dragWindow" @dblclick="maximizeWindow">
       <div class="archive-header-inner">
         <div class="archive-path">
           <button class="archive-brand" type="button" @click="openCabinet()"><span aria-hidden="true"></span>纸间</button>
@@ -4101,16 +4595,16 @@ async function openSearchResult(chapter: Chapter) {
             </div>
           </div>
           <span class="archive-hide-md"><ThemePicker ref="themePickerRef" /></span>
-          <span class="archive-hide-md"><SettingsModal ref="settingsModalRef" /></span>
-          <button class="archive-refresh archive-hide-lg" :disabled="busy" title="从 GitHub 恢复笔记到本机，保留未同步草稿" aria-label="从 GitHub 恢复笔记，保留未同步草稿" @click="refresh">恢复</button>
-          <button class="archive-sync archive-hide-lg" :disabled="busy" title="将勾选的笔记、当前章节或书柜整理提交到 GitHub" aria-label="将勾选的笔记、当前章节或书柜整理同步到 GitHub" @click="syncFromHeader">同步</button>
+          <span class="archive-hide-md"><SettingsModal ref="settingsModalRef" :workspace-repository="initialRepository" :repositories="additionalRepositories" :restore-repository="restoreRepository" :repository-busy="busy || writing" @restore-repository-change="changeRestoreRepository" @manage-repositories="goToConnection" /></span>
+          <button class="archive-refresh archive-hide-lg" :disabled="busy" :title="restoreRepository ? `从 ${parseRepository(restoreRepository).providerLabel} 恢复笔记到本机，保留未同步草稿` : '连接仓库后恢复笔记'" aria-label="从默认仓库恢复笔记，保留未同步草稿" @click="refresh">恢复</button>
+          <button class="archive-sync archive-hide-lg" :disabled="busy" title="将勾选的笔记、当前章节或书柜整理同步到已绑定仓库" aria-label="同步到已绑定仓库" @click="syncFromHeader">同步</button>
           <button type="button" class="archive-new archive-hide-md" :disabled="busy" @click="importing = true">导入</button>
           <button type="button" class="archive-new" :disabled="busy" @click="openNewNote">＋ 新建笔记</button>
           <div class="archive-overflow-wrap">
             <button type="button" class="archive-new archive-overflow-btn" :aria-expanded="headerMenuOpen" aria-label="更多操作" title="更多操作" @click="headerMenuOpen = !headerMenuOpen">⋯</button>
             <div v-if="headerMenuOpen" class="archive-overflow-menu" role="menu" @click="headerMenuOpen = false">
-              <button type="button" role="menuitem" :disabled="busy" @click="refresh">从 GitHub 恢复</button>
-              <button type="button" role="menuitem" :disabled="busy" @click="syncFromHeader">同步到 GitHub</button>
+              <button type="button" role="menuitem" :disabled="busy" @click="refresh">从默认仓库恢复</button>
+              <button type="button" role="menuitem" :disabled="busy" @click="syncFromHeader">同步到已绑定仓库</button>
               <button type="button" role="menuitem" :disabled="busy" @click="importing = true">导入笔记与文档</button>
               <button type="button" role="menuitem" @click="themePickerRef?.show()">主题与自定义配色</button>
               <button type="button" role="menuitem" @click="settingsModalRef?.show()">常规设置</button>
@@ -4129,24 +4623,34 @@ async function openSearchResult(chapter: Chapter) {
           </div>
         </div>
       </div>
-      <div v-if="transferState.phase !== 'idle'" class="transfer-rail" :class="`is-${transferState.phase}`" aria-hidden="true">
+      <div v-if="topRailPhase !== 'idle'" class="transfer-rail" :class="`is-${topRailPhase}`" aria-hidden="true">
         <span
           class="transfer-rail-fill"
-          :style="{ width: transferState.phase === 'running' ? `${transferPercent ?? 100}%` : '100%' }"
+          :style="{ width: `${topRailPercent}%` }"
         ></span>
-        <span v-if="transferState.phase !== 'settling'" class="transfer-rail-label">
-          {{
-            transferState.phase === 'running'
-              ? (transferDetail
-                ? `${transferDetail}${transferPercent !== null ? ` (${transferPercent}%)` : ''}`
-                : (transferState.kind === 'sync' ? '同步中…' : '正在从 GitHub 恢复…'))
-              : (transferState.kind === 'sync' ? '同步完成 ✓' : '恢复完成 ✓')
-          }}
+        <span v-if="topRailPhase !== 'settling' && topRailLabel" class="transfer-rail-label">
+          {{ topRailLabel }}
         </span>
       </div>
-      <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">{{ transferState.phase === 'running' ? (transferState.kind === 'sync' ? '正在同步' : '正在恢复') : transferState.phase === 'success' ? (transferState.kind === 'sync' ? '同步完成' : '恢复完成') : '' }}</span>
+      <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">{{ topRailPhase !== 'idle' && topRailPhase !== 'settling' ? topRailLabel : '' }}</span>
     </header>
     <div v-if="draggingFiles" class="import-drop-indicator" aria-hidden="true">松开导入笔记或外部文档（MD / TXT / PDF / Word / PPT 等）</div>
+    <input ref="groupImportFileInput" class="sr-only" type="file" accept=".md,.txt,.pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.csv,.rtf,text/markdown,text/plain,application/pdf" multiple @change="fileInputImport">
+    <div v-if="syncGuideOpen" class="archive-modal" @click.self="closeSyncGuide" @keydown.esc.prevent.stop="closeSyncGuide">
+      <section class="archive-dialog sync-guide-dialog" role="dialog" aria-modal="true" aria-labelledby="sync-guide-title">
+        <div class="archive-dialog-heading"><h2 id="sync-guide-title">令牌与同步说明</h2><button ref="syncGuideCloseButton" type="button" aria-label="关闭说明" @click="closeSyncGuide">×</button></div>
+        <div class="sync-guide-body">
+          <div v-for="section in syncGuideSections" :key="section.heading" class="sync-guide-item">
+            <h3>{{ section.heading }}</h3>
+            <p>
+              {{ section.text }}
+              <a v-if="'linkHref' in section && section.linkHref" :href="section.linkHref" target="_blank" rel="noopener noreferrer">{{ section.linkLabel }}</a>
+            </p>
+          </div>
+        </div>
+        <div class="archive-dialog-actions"><button type="button" class="primary-button" @click="closeSyncGuide">知道了</button></div>
+      </section>
+    </div>
     <div v-if="importing" class="archive-modal" @click.self="importing = false" @keydown.esc="importing = false">
       <div class="archive-dialog import-dialog" role="dialog" aria-modal="true" aria-labelledby="import-title">
         <div class="archive-dialog-heading"><h2 id="import-title">导入笔记与文档</h2><button type="button" aria-label="关闭" @click="importing = false">×</button></div>
@@ -4380,8 +4884,6 @@ async function openSearchResult(chapter: Chapter) {
         </template>
       </div>
       <div v-if="!selectedChapter && error" class="feedback error" role="alert">{{ error }}</div>
-      <p v-if="!selectedChapter && notice" class="feedback" role="status">{{ notice }}</p>
-      <p v-if="busy" class="feedback" role="status">正在读取或保存笔记…</p>
       <div v-if="!initialRepository && !chosenCabinet && hasLegacyWorkspace" class="legacy-workspace-notice" role="status">
         <span>检测到旧版本地数据，仍保存在此设备。连接原仓库后，可在同步设置中导入或导出。</span>
         <a href="#connection" @click="revealConnection">前往同步设置 →</a>
@@ -4490,7 +4992,10 @@ async function openSearchResult(chapter: Chapter) {
         <div class="contents-list">
             <div class="chapter-title reference-chapter-heading">
               <div><small>CHAPTER DIRECTORY</small><h2>章节目录</h2></div>
-              <button class="primary-button" :disabled="busy" :aria-expanded="creatingChapter" @click="creatingChapter = !creatingChapter">＋ 新建章节</button>
+              <div class="chapter-heading-actions">
+                <button class="primary-button" :disabled="busy" :aria-expanded="creatingChapter" @click="newChapterGroup = ''; creatingChapter = !creatingChapter">＋ 新建章节</button>
+                <button class="archive-new" type="button" :disabled="busy" :aria-expanded="creatingGroup" @click="groupError = ''; creatingGroup = !creatingGroup">＋ 新建文件夹</button>
+              </div>
             </div>
             <form v-if="creatingChapter" class="inline-form" @submit.prevent="addChapter">
               <label for="chapter-name">章节名称</label>
@@ -4500,7 +5005,15 @@ async function openSearchResult(chapter: Chapter) {
                 <option value="txt">纯文本 (.txt)</option>
               </select>
               <button class="primary-button" :disabled="busy">创建</button>
-              <button type="button" class="text-button" @click="creatingChapter = false">取消</button>
+              <button type="button" class="text-button" @click="creatingChapter = false; newChapterGroup = ''">取消</button>
+              <p v-if="newChapterGroup" class="inline-group-hint">将归入文件夹“{{ newChapterGroup }}” <button type="button" class="text-button" @click="newChapterGroup = ''">取消归组</button></p>
+            </form>
+            <form v-if="creatingGroup" class="inline-form" @submit.prevent="addChapterGroup">
+              <label for="group-name">文件夹名称</label>
+              <input id="group-name" v-model="newGroupName" maxlength="120" required placeholder="例如：第 01 章 基础">
+              <button class="primary-button" :disabled="busy">创建文件夹</button>
+              <button type="button" class="text-button" @click="creatingGroup = false; groupError = ''">取消</button>
+              <p v-if="groupError" class="feedback error" role="alert">{{ groupError }}</p>
             </form>
             <div class="chapter-directory-scroll" role="region" aria-label="章节列表与管理" tabindex="0"
               @dragover.capture="scrollChapterDrag" @dragleave="leaveChapterDrag"
@@ -4514,10 +5027,11 @@ async function openSearchResult(chapter: Chapter) {
               <button class="delete-button" type="button" :disabled="busy || !deleteChapterIds.length" @click="deleteManaged([], filteredChapters.filter(chapter => deleteChapterIds.includes(chapter.id)))">删除所选章节（{{ deleteChapterIds.length }}）</button>
             </details>
             <ChapterOrderList :chapters="chapters" :filtered="filteredChapters" :selected-id="selectedChapter?.id"
-              :disabled="busy || writing" :searching="!!query.trim()" :reading-states="chapterReadingStates"
+              :disabled="busy || writing" :searching="!!query.trim()" :group-meta="selectedBook ? bookChapterGroups(selectedBook) : []" :reading-states="chapterReadingStates"
               :show-reading-progress="settings.showReadingProgress" :show-progress-fraction="settings.showProgressFraction"
-              @open="openChapter" @reorder="reorderChapters" @rename="beginChapterRename" @toggle-read="toggleChapterRead" />
-            <p v-if="!filteredChapters.length" class="empty">{{ query ? '本册没有匹配的章节。' : '还没有章节。点「添加章节」写下第一页。' }}</p>
+              @open="openChapter" @reorder="reorderChapters" @rename="beginChapterRename" @toggle-read="toggleChapterRead"
+              @new-in-group="startGroupChapter" @import-in-group="startGroupImport" @rename-group="beginGroupRename" @delete-group="deleteChapterGroup" />
+            <p v-if="!filteredChapters.length" class="empty">{{ query ? '本册没有匹配的章节。' : '还没有章节。点「新建章节」写下第一页。' }}</p>
             </div>
         </div>
       </div>
@@ -4684,7 +5198,6 @@ async function openSearchResult(chapter: Chapter) {
         <button v-if="error.includes('远程')" class="text-button" :disabled="busy" @click="inspectRemote">查看远程版本</button>
         <a v-if="!connected" href="#connection" @click="revealConnection">连接 GitHub</a>
       </div>
-      <p v-if="notice" class="feedback" role="status">{{ notice }}</p>
       <div v-if="remoteVersion" class="remote-box">
         <h3>GitHub 上的版本</h3>
         <p>对照下面的内容编辑草稿，再选择「已完成合并」并同步。</p>
@@ -4724,7 +5237,7 @@ async function openSearchResult(chapter: Chapter) {
         <template v-else>
           <p class="connected">令牌已设置，写入权限将在同步时验证。</p>
           <label v-if="isHosted" class="auto-setting">
-            <input v-model="autoSave" type="checkbox"> 自动保存到 GitHub
+            <input v-model="autoSave" type="checkbox"> 自动同步到已绑定仓库
           </label>
           <p v-if="isHosted" role="status">{{ autoStatus }}</p>
           <button class="text-button" :disabled="busy" @click="changingRepository = true; repositoryInput = repository; tokenInput = ''">切换仓库</button>
@@ -4741,19 +5254,32 @@ async function openSearchResult(chapter: Chapter) {
           :clear-target-credential="clearTargetCredential"
           @change="handleAdditionalRepositoriesChange"
         />
+        <label v-if="initialRepository && additionalRepositories.length" class="sync-restore-setting">
+          <strong>默认恢复仓库</strong>
+          <span class="sync-restore-select"><select :value="restoreRepository" :disabled="busy || writing" @change="setRestoreRepository">
+            <option v-for="target in [initialRepository, ...additionalRepositories]" :key="target" :value="target">{{ parseRepository(target).providerLabel }} · {{ parseRepository(target).slug }}</option>
+          </select></span>
+        </label>
+        <p v-if="initialRepository && additionalRepositories.length">恢复时使用所选仓库的令牌；同步仍会发送到所有绑定的仓库。</p>
         <p v-if="additionalRepositoriesError" class="feedback error" role="alert">{{ additionalRepositoriesError }}</p>
         <p v-if="unconfirmedMirrorCount" class="feedback">有 {{ unconfirmedMirrorCount }} 项主仓库结果尚未确认。<button type="button" class="text-button" :disabled="busy || writing" @click="discardUnconfirmedMirrorSnapshots">检查并清除未确认快照</button></p>
-        <ul v-if="Object.keys(additionalRepositoryResults).length" aria-label="各仓库同步结果">
-          <li v-for="target in additionalRepositories.filter(item => additionalRepositoryResults[item])" :key="target">{{ parseRepository(target).providerLabel }} · {{ parseRepository(target).slug }}：{{ additionalRepositoryResults[target] }}</li>
+        <ul v-if="Object.keys(additionalRepositoryResults).length" class="secondary-sync-results" aria-label="各仓库同步结果">
+          <li v-for="target in additionalRepositories.filter(item => additionalRepositoryResults[item])" :key="target" class="secondary-sync-result-item">
+            <div>{{ parseRepository(target).providerLabel }} · {{ parseRepository(target).slug }}：{{ additionalRepositoryResults[target] }}</div>
+            <div v-if="additionalRepositoryResults[target]?.includes('存在冲突')" class="conflict-resolve-actions">
+              <button type="button" class="archive-new" :disabled="busy || writing" @click="resolveSecondaryConflict(target, 'overwrite-remote')">保留本机版本（覆盖远端）</button>
+              <button type="button" class="archive-new" :disabled="busy || writing" @click="resolveSecondaryConflict(target, 'use-remote')">使用该远端版本（拉取恢复）</button>
+            </div>
+          </li>
         </ul>
-        <button v-if="additionalRepositories.length" type="button" class="text-button" :disabled="busy || writing || !connected" @click="syncSecondaryOnly">检查并重试其他仓库</button>
+        <button v-if="additionalRepositories.length" type="button" class="text-button" :disabled="busy || writing || !connected" @click="syncSecondaryOnly">重新同步其他仓库</button>
         <button v-if="initialRepository && hasLegacyWorkspace" type="button" class="text-button" :disabled="busy" @click="importOlderWorkspace">导入旧版本地数据</button>
         <button v-if="hasLegacyWorkspace" type="button" class="text-button" :disabled="busy" @click="exportOlderWorkspace">导出旧版本地数据</button>
         <button v-if="initialRepository && hasUnboundWorkspace" type="button" class="text-button" :disabled="busy" @click="importUnboundWorkspace">导入未关联的本机笔记</button>
         <button v-if="initialRepository" type="button" class="text-button" :disabled="busy" @click="returnToLocalWorkspace">返回未关联的本机工作区</button>
         <p v-if="isDesktop">令牌使用 Windows 当前账户加密保存在本机；断开连接会清除。</p>
         <p v-else>令牌保存在此浏览器的本地存储中，刷新后会恢复；同一浏览器的扩展或此站点脚本可能读取它，请仅在可信设备上使用。断开连接会清除。</p>
-        <a href="./guide.html">查看令牌设置和同步说明 ↗</a>
+        <button type="button" class="text-button" @click="openSyncGuide">查看令牌设置和同步说明</button>
       </div>
       </div>
     </details>
@@ -4764,6 +5290,20 @@ async function openSearchResult(chapter: Chapter) {
 <style scoped src="./batch.css"></style>
 <style scoped src="./reference-chapters.css"></style>
 <style scoped>
+.sync-restore-setting { display: grid; gap: 6px; margin-top: 14px; }
+.sync-restore-select { position: relative; display: block; }
+.sync-restore-select::after { content: '▾'; position: absolute; top: 50%; right: 13px; transform: translateY(-50%); pointer-events: none; color: var(--ink, #111); }
+.sync-restore-select select { appearance: none; width: 100%; min-height: 40px; padding: 8px 36px 8px 10px; border: 1.5px solid var(--line, #111); border-radius: 6px; background: var(--panel, #fff); color: var(--ink, #111); cursor: pointer; }
+.sync-restore-select select:focus-visible { outline: 2px solid var(--ink, #111); outline-offset: 2px; }
+.sync-guide-dialog { width: min(100%, 620px); gap: 10px; }
+.sync-guide-body { display: grid; gap: 12px; }
+.sync-guide-item { display: grid; gap: 4px; }
+.sync-guide-dialog h3 { margin: 0; color: var(--ink, #111); font-size: 15px; font-weight: 700; }
+.sync-guide-dialog p { margin: 0; line-height: 1.7; font-size: 13.5px; color: var(--ink, #111); }
+.sync-guide-dialog a { margin-left: 4px; color: var(--red, #6e4726); text-decoration: underline; }
+.secondary-sync-results { list-style: none; padding: 0; margin: 8px 0; display: grid; gap: 8px; }
+.secondary-sync-result-item { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--line, #111); border-radius: 8px; background: var(--panel, #fff); font-size: 13px; }
+.conflict-resolve-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .book-location-progress { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .book-location-progress .move-book { min-width: 0; }
 .book-reading-progress { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; color: var(--muted, #666); font-size: 12px; white-space: nowrap; }
@@ -5049,4 +5589,7 @@ async function openSearchResult(chapter: Chapter) {
   background: var(--panel, #fff);
   color: var(--ink, #111);
 }
+.chapter-heading-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.inline-group-hint { flex-basis: 100%; margin: 0; color: var(--muted, #666); font-size: 12px; }
+.inline-group-hint .text-button { margin-left: 6px; font-size: 12px; }
 </style>

@@ -2,13 +2,13 @@
 import { defaultCatalog, parseCatalog, serializeCatalog, type CabinetCatalog, type CatalogVersion } from './cabinetStore'
 import { normalizeRepository, parseRepository, type GitProvider } from './repository'
 import { readNotebookDescription, writeNotebookDescription } from './notebookDescription'
-import { readNotebookChapterOrder, writeNotebookChapterOrder } from './notebookChapterOrder'
+import { readNotebookChapterGroups, readNotebookChapterOrder, writeNotebookChapterGroups, writeNotebookChapterOrder, type ChapterGroupMeta } from './notebookChapterOrder'
 import { extractMarkdownTitle } from './notebookTitle'
 import { MAX_ATTACHMENT_BYTES, validateAttachment, validateAttachmentPath, type NoteAttachment } from './attachmentStore'
 import { ALL_SUPPORTED_IMPORT_EXTENSIONS, BINARY_DOCUMENT_EXTENSIONS, MAX_GITHUB_DOCUMENT_BYTES, normalizeFileExt, validateDocumentPath, type StoredDocumentFile } from './documentFiles'
 export { normalizeRepository, parseRepository } from './repository'
 export type { CabinetCatalog, CatalogVersion } from './cabinetStore'
-export type Notebook = { id: string; title: string; sha: string; description?: string; indexContent?: string; chapterOrder?: string[] }
+export type Notebook = { id: string; title: string; sha: string; description?: string; indexContent?: string; chapterOrder?: string[]; chapterGroups?: ChapterGroupMeta[] }
 export type Chapter = { bookId: string; id: string; title: string; content: string; sha: string; ext?: string; filePath?: string; fileName?: string; fileSize?: number; binaryBytes?: Uint8Array }
 /** A standalone document file in docs/pages, independent of notebooks. */
 export type Page = { id: string; title: string; content: string; sha: string; ext?: string; filePath?: string; fileName?: string; fileSize?: number; binaryBytes?: Uint8Array }
@@ -211,7 +211,7 @@ export function createNotebookStore(repository?: string | null) {
     if (provider === 'gitee' || provider === 'gitcode') {
       return {
         Accept: 'application/json',
-        ...(token ? { Authorization: provider === 'gitee' ? `token ${token}` : `Bearer ${token}` } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(withJson ? { 'Content-Type': 'application/json' } : {})
       }
     }
@@ -221,6 +221,25 @@ export function createNotebookStore(repository?: string | null) {
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(withJson ? { 'Content-Type': 'application/json' } : {})
     }
+  }
+
+  async function authOrRateLimitError(response: Response): Promise<NotebookStoreError> {
+    if (response.status === 403) {
+      if (response.headers.get('x-ratelimit-remaining') === '0') {
+        return new NotebookStoreError('auth', `${providerLabel} 匿名访问已达每小时上限（60 次），请稍后重试或连接个人令牌。`)
+      }
+      const errBody = await response.text().catch(() => '')
+      if (/rate\s*limit/i.test(errBody)) {
+        return new NotebookStoreError(
+          'auth',
+          token
+            ? `${providerLabel} 接口请求过于频繁（403 Rate Limit Exceeded），请稍后重试。`
+            : `${providerLabel} 匿名访问触发了官方接口限流（403 Rate Limit Exceeded）。请先连接个人令牌，或改用 GitHub 公开链接 / 纸间离线分享链接。`
+        )
+      }
+    }
+    const hint = provider === 'gitee' ? '（Gitee 私人令牌需勾选 projects 权限）' : ''
+    return new NotebookStoreError('auth', `${providerLabel} 拒绝访问。请检查令牌权限${hint}或稍后重试。`)
   }
 
   async function request(path: string, options: { allowMissing?: boolean } = {}): Promise<unknown> {
@@ -275,11 +294,8 @@ export function createNotebookStore(repository?: string | null) {
     }
     if (response.status === 404 && options.allowMissing) return null
     if (!response.ok) {
-      if (response.status === 403 && response.headers.get('x-ratelimit-remaining') === '0') {
-        throw new NotebookStoreError('auth', `${providerLabel} 匿名访问已达每小时上限（60 次），请稍后重试或连接个人令牌。`)
-      }
       if (response.status === 401 || response.status === 403) {
-        throw new NotebookStoreError('auth', `${providerLabel} 拒绝访问。请检查令牌权限或稍后重试。`)
+        throw await authOrRateLimitError(response)
       }
       if (response.status === 404) throw new NotebookStoreError('not-found', '文件不存在或无权访问。')
       throw new NotebookStoreError('github', `${providerLabel} 请求失败（HTTP ${response.status}）。`)
@@ -312,7 +328,7 @@ export function createNotebookStore(repository?: string | null) {
         : `无法连接 ${providerLabel}。提交结果可能未知，请保留草稿并用相同内容重试。`)
     }
     if (!response.ok) {
-      if (response.status === 401 || response.status === 403) throw new NotebookStoreError('auth', `${providerLabel} 拒绝访问。请检查令牌权限或稍后重试。`)
+      if (response.status === 401 || response.status === 403) throw await authOrRateLimitError(response)
       if (method === 'PATCH' && (response.status === 409 || response.status === 422)) {
         throw new NotebookStoreError('conflict', '同步期间远程分支发生变化，请保留草稿并重新检查后重试。')
       }
@@ -350,7 +366,7 @@ export function createNotebookStore(repository?: string | null) {
       }
     }
     if (!res.ok) {
-      if (res.status === 401 || res.status === 403) throw new NotebookStoreError('auth', `${providerLabel} 拒绝访问，请检查令牌权限。`)
+      if (res.status === 401 || res.status === 403) throw await authOrRateLimitError(res)
       throw new NotebookStoreError('not-found', `仓库或 ${activeBranch} 分支不存在，或无权访问。`)
     }
     const data = await res.json() as { commit?: { sha?: string; id?: string } }
@@ -614,10 +630,12 @@ export function createNotebookStore(repository?: string | null) {
       // For existing indexes never reconstruct the file: preserve all other user content.
       if (book.sha && typeof book.indexContent !== 'string') throw new NotebookStoreError('invalid', '缺少笔记本原始内容，请先恢复后再编辑简介。')
       const original = book.indexContent ?? `# ${title}\n`
-      const content = writeNotebookChapterOrder(writeNotebookDescription(original, book.description ?? readNotebookDescription(original)), book.chapterOrder)
+      const withDescription = writeNotebookDescription(original, book.description ?? readNotebookDescription(original))
+      const content = writeNotebookChapterOrder(writeNotebookChapterGroups(withDescription, book.chapterGroups), book.chapterOrder)
       // Validate even when this request only changes the description. Never
       // discover corrupt order metadata after a GitHub commit has been made.
       readNotebookChapterOrder(content)
+      readNotebookChapterGroups(content)
       changes.push({ path, content, baseline: book.sha || '', desired: await blobSha(content) })
     }
     for (const chapter of chapters) {
@@ -859,8 +877,9 @@ export function createNotebookStore(repository?: string | null) {
       parent, head,
       books: newBooks.map(book => {
         const original = book.indexContent ?? `# ${checkTitle(book.title)}\n`
-        const indexContent = writeNotebookChapterOrder(writeNotebookDescription(original, book.description ?? readNotebookDescription(original)), book.chapterOrder)
-        return { ...book, title: checkTitle(book.title), indexContent, chapterOrder: readNotebookChapterOrder(indexContent), sha: desiredByPath.get(`docs/${ROOT}/${book.id}/index.md`)! }
+        const withDescription = writeNotebookDescription(original, book.description ?? readNotebookDescription(original))
+        const indexContent = writeNotebookChapterOrder(writeNotebookChapterGroups(withDescription, book.chapterGroups), book.chapterOrder)
+        return { ...book, title: checkTitle(book.title), indexContent, chapterOrder: readNotebookChapterOrder(indexContent), chapterGroups: readNotebookChapterGroups(indexContent), sha: desiredByPath.get(`docs/${ROOT}/${book.id}/index.md`)! }
       }),
       chapters: chapters.map(chapter => {
         const ext = itemExt(chapter)
@@ -1194,7 +1213,7 @@ export function createNotebookStore(repository?: string | null) {
           return null
         }
         const content = decode(data)
-        return { id: item.name, title: titleFrom(content, item.name), sha: data.sha, description: readNotebookDescription(content), indexContent: content, chapterOrder: readNotebookChapterOrder(content) }
+        return { id: item.name, title: titleFrom(content, item.name), sha: data.sha, description: readNotebookDescription(content), indexContent: content, chapterOrder: readNotebookChapterOrder(content), chapterGroups: readNotebookChapterGroups(content) }
       }))
       return found.filter((book): book is Notebook => book !== null)
     },

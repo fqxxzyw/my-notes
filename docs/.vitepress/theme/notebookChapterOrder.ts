@@ -1,6 +1,15 @@
 /** A notebook's ordering lives in its index; chapter Markdown files are never renamed. */
 const KEY = '<!-- paper-notes-chapter-order:'
+const GROUP_KEY = '<!-- paper-notes-chapter-groups:'
 const ID = /^[a-zA-Z0-9_-]+$/
+const GROUP_MARKER = /^<!-- paper-notes-chapter-groups:(.*?) -->$/
+
+export interface ChapterGroupMeta {
+  /** Chapter path prefix (the top-level folder name inside the notebook). */
+  path: string
+  /** Display title; may differ after the user renames a folder. */
+  title: string
+}
 const ENCODED_CHAPTER_ID = /^c_[a-f0-9]{32}_([A-Za-z0-9_-]+)$/
 const OVERVIEW_NAME = /^(?:readme|index)$/i
 const NUMERIC_PREFIX = /^\d+/
@@ -93,17 +102,93 @@ export function chapterDisplayInfo(
 export interface ChapterDirectoryGroup<T> {
   key: string
   groupName: string
+  /** Visible heading after an optional group rename. */
+  displayName: string
+  /** Top-level folder path for named groups. */
+  path?: string
   items: T[]
+}
+
+export function validateChapterGroups(value: unknown): ChapterGroupMeta[] {
+  if (!Array.isArray(value) || value.length > 999) throw new Error('章节分组数据无效，请检查笔记本索引。')
+  const seen = new Set<string>()
+  return value.map(entry => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('章节分组数据无效，请检查笔记本索引。')
+    const item = entry as Record<string, unknown>
+    const path = typeof item.path === 'string' ? item.path.trim() : ''
+    const title = typeof item.title === 'string' ? item.title.trim() : ''
+    if (!path || path.length > 120 || /[\\/\r\n\u0000-\u001f\u007f]/.test(path) || path === '.' || path === '..' || seen.has(path)) {
+      throw new Error('章节分组名称无效或重复，请检查笔记本索引。')
+    }
+    if (!title || title.length > 120 || /[\r\n\u0000-\u001f\u007f]/.test(title)) throw new Error('章节分组标题无效，请检查笔记本索引。')
+    seen.add(path)
+    return { path, title }
+  })
+}
+
+function cleanTailLines(content: string): { lines: string[]; newline: string } {
+  const newline = content.includes('\r\n') ? '\r\n' : '\n'
+  const lines = content.split(/\r?\n/)
+  while (lines.length && lines[lines.length - 1] === '') lines.pop()
+  return { lines, newline }
+}
+
+/** Group metadata is the app-owned line immediately before chapter order. */
+export function readNotebookChapterGroups(content: string): ChapterGroupMeta[] | undefined {
+  const { lines } = cleanTailLines(content)
+  if (lines.length && /^<!-- paper-notes-description:.* -->$/.test(lines[lines.length - 1])) lines.pop()
+  if (lines.length && /^<!-- paper-notes-chapter-order:.* -->$/.test(lines[lines.length - 1])) lines.pop()
+  const last = lines[lines.length - 1]
+  if (!last) return undefined
+  const marker = GROUP_MARKER.exec(last)
+  if (!marker) return undefined
+  try {
+    return validateChapterGroups(JSON.parse(marker[1]))
+  } catch (error) {
+    if (error instanceof Error) throw new Error('章节分组标记损坏，请先检查笔记本索引。')
+    throw error
+  }
+}
+
+function groupMarkerLine(value: readonly ChapterGroupMeta[]): string {
+  return `${GROUP_KEY}${JSON.stringify(validateChapterGroups(value)).replace(/-/g, '\\u002d')} -->`
+}
+
+/** Undefined keeps every existing byte untouched; an empty list removes the marker. */
+export function writeNotebookChapterGroups(content: string, value?: readonly ChapterGroupMeta[]): string {
+  if (value === undefined) return content
+  const groups = validateChapterGroups(value)
+  const { lines, newline } = cleanTailLines(content)
+  let removed = false
+  let descriptionIndex = lines.length
+  if (lines.length && /^<!-- paper-notes-description:.* -->$/.test(lines[lines.length - 1])) descriptionIndex = lines.length - 1
+  let orderIndex = descriptionIndex
+  if (orderIndex > 0 && /^<!-- paper-notes-chapter-order:.* -->$/.test(lines[orderIndex - 1])) orderIndex--
+  // Remove only the final controlled group line, never a user's example line.
+  if (orderIndex > 0 && GROUP_MARKER.test(lines[orderIndex - 1])) { lines.splice(orderIndex - 1, 1); orderIndex--; descriptionIndex--; removed = true }
+  else if (descriptionIndex === lines.length && lines.length && GROUP_MARKER.test(lines[lines.length - 1])) { lines.pop(); removed = true }
+  if (!groups.length) {
+    if (!removed) return content
+    return lines.join(newline) + (content.endsWith('\n') ? newline : '')
+  }
+  let insertAt = orderIndex <= lines.length ? orderIndex : lines.length
+  if (orderIndex > 0 && GROUP_MARKER.test(lines[orderIndex - 1])) insertAt = orderIndex - 1
+  insertAt = Math.min(insertAt, lines.length)
+  lines.splice(insertAt, 0, groupMarkerLine(groups))
+  return lines.join(newline) + newline
 }
 
 /**
  * Group chapters into ordered directory sections:
  * - Consecutive chapters sharing the same top-level folder (`groupName`) form a collapsible 章 group.
  * - Flat chapters (no subfolder) appear directly without a folder wrapper.
+ * - Empty user-created folders are appended using the notebook's group metadata.
  */
 export function groupChaptersForDirectory<T extends { id: string; title: string }>(
-  chapters: readonly T[]
+  chapters: readonly T[],
+  groupsMeta: readonly ChapterGroupMeta[] = []
 ): ChapterDirectoryGroup<T>[] {
+  const metaByPath = new Map(groupsMeta.map(group => [group.path, group]))
   const groups: ChapterDirectoryGroup<T>[] = []
   for (const chapter of chapters) {
     const info = chapterDisplayInfo(chapter)
@@ -112,8 +197,20 @@ export function groupChaptersForDirectory<T extends { id: string; title: string 
     if (info.groupName && prev && prev.key === key) {
       prev.items.push(chapter)
     } else {
-      groups.push({ key, groupName: info.groupName, items: [chapter] })
+      groups.push({
+        key,
+        groupName: info.groupName,
+        displayName: info.groupName ? (metaByPath.get(info.groupName)?.title || info.groupName) : '',
+        ...(info.groupName ? { path: info.groupName } : {}),
+        items: [chapter]
+      })
     }
+  }
+  const present = new Set(groups.filter(group => group.groupName).map(group => group.groupName))
+  for (const meta of groupsMeta) {
+    if (present.has(meta.path)) continue
+    present.add(meta.path)
+    groups.push({ key: `dir:${meta.path}`, groupName: meta.path, displayName: meta.title || meta.path, path: meta.path, items: [] })
   }
   return groups
 }

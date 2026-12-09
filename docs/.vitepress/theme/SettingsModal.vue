@@ -2,6 +2,10 @@
 import { nextTick, ref } from 'vue'
 import { useAppSettings } from './appSettings'
 import { playBookHover } from './shelfAudio'
+import { parseRepository } from './repository'
+
+const props = defineProps<{ workspaceRepository: string; repositories: string[]; restoreRepository: string; repositoryBusy?: boolean }>()
+const emit = defineEmits<{ restoreRepositoryChange: [repository: string]; manageRepositories: [] }>()
 
 const open = ref(false)
 const trigger = ref<HTMLButtonElement | null>(null)
@@ -46,7 +50,7 @@ function changeFontSize(delta: number) {
 }
 
 function trapFocus(event: KeyboardEvent) {
-  const focusables = Array.from(dialog.value?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)') || [])
+  const focusables = Array.from(dialog.value?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled)') || [])
   if (!focusables.length) return
   const active = document.activeElement
   if (event.shiftKey && (active === focusables[0] || !dialog.value?.contains(active))) {
@@ -56,6 +60,17 @@ function trapFocus(event: KeyboardEvent) {
     event.preventDefault()
     focusables[0].focus()
   }
+}
+
+function changeRestoreSource(event: Event) {
+  const select = event.target as HTMLSelectElement
+  emit('restoreRepositoryChange', select.value)
+  void nextTick(() => { select.value = props.restoreRepository })
+}
+
+function manageRepositories() {
+  close()
+  emit('manageRepositories')
 }
 
 defineExpose({ show })
@@ -97,6 +112,53 @@ defineExpose({ show })
         </header>
 
         <div class="paper-settings-list">
+          <div class="paper-settings-row paper-settings-repository">
+            <div class="paper-settings-copy">
+              <strong>默认恢复仓库</strong>
+              <small>恢复时从这里下载；同步仍发送到所有已绑定仓库</small>
+              <button type="button" class="paper-settings-repository-manage" @click="manageRepositories">{{ workspaceRepository ? '管理同步仓库' : '连接同步仓库' }} →</button>
+            </div>
+            <label v-if="workspaceRepository" class="paper-settings-select-wrap">
+              <span class="sr-only">选择默认恢复仓库</span>
+              <select :value="restoreRepository" :disabled="repositoryBusy" @change="changeRestoreSource">
+                <option v-for="target in [workspaceRepository, ...repositories]" :key="target" :value="target">{{ parseRepository(target).providerLabel }} · {{ parseRepository(target).slug }}</option>
+              </select>
+            </label>
+          </div>
+          <div class="paper-settings-row">
+            <div class="paper-settings-copy">
+              <strong>显示阅读进度</strong>
+              <small>在章节卡片和笔记本中显示阅读进度</small>
+            </div>
+            <button
+              type="button"
+              class="paper-settings-switch"
+              role="switch"
+              aria-label="显示阅读进度"
+              :aria-checked="settings.showReadingProgress"
+              @click="toggleReadingProgress"
+            >
+              {{ settings.showReadingProgress ? '显示' : '隐藏' }}
+            </button>
+          </div>
+
+          <div class="paper-settings-row">
+            <div class="paper-settings-copy">
+              <strong>显示进度分数</strong>
+              <small>显示已读章节数与总章节数</small>
+            </div>
+            <button
+              type="button"
+              class="paper-settings-switch"
+              role="switch"
+              aria-label="显示进度分数"
+              :aria-checked="settings.showProgressFraction"
+              @click="toggleProgressFraction"
+            >
+              {{ settings.showProgressFraction ? '显示' : '隐藏' }}
+            </button>
+          </div>
+
           <div class="paper-settings-row">
             <div class="paper-settings-copy">
               <strong>显示阅读进度</strong>

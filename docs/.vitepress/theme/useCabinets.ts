@@ -182,9 +182,12 @@ export function useCabinets(repository?: string | null) {
     try { persist() } catch (error) { journal.value = before; throw error }
   }
   // Only include cabinet changes needed by the selected books or explicitly requested cabinets.
-  function prepare(bookIds: string[], cabinetIds: string[]): CatalogVersion | undefined {
+  function prepare(bookIds: string[], cabinetIds: string[], options?: { remote: CatalogVersion; preferLocal: boolean }): CatalogVersion | undefined {
     if (inFlight) throw new Error('书柜同步正在进行，请等待完成后重试。')
-    const source = base.value.catalog
+    // Read the remote version only for submission. Do not replace the local
+    // view until the commit succeeds; failed syncs must leave it intact.
+    const submissionBase = options ? projected(options.remote) : base.value
+    const source = submissionBase.catalog
     const next: CabinetCatalog = { schemaVersion: 2, cabinets: source.cabinets.map(c => ({ ...c })), assignments: { ...source.assignments } }
     const needed = new Set([...cabinetIds, ...bookIds.map(assigned)])
     let changed = false
@@ -192,10 +195,10 @@ export function useCabinets(repository?: string | null) {
     for (const id of cabinetIds) {
       const stored = journal.value.removed?.[id]
       if (!stored) continue
-      const removal = typeof stored === 'string' ? { title: stored, sha: base.value.sha } : stored
+      const removal = typeof stored === 'string' ? { title: stored, sha: submissionBase.sha } : stored
       if (id === 'general') throw new Error('默认书柜不能删除。')
       const current = source.cabinets.find(c => c.id === id)
-      if (current && (current.title !== removal.title || base.value.sha !== removal.sha)) throw new Error('远程书柜内容已变化，请恢复后重新检查。')
+      if (current && (current.title !== removal.title || submissionBase.sha !== removal.sha)) throw new Error('远程书柜内容已变化，请恢复后重新检查。')
       next.cabinets = next.cabinets.filter(c => c.id !== id)
       for (const [book, target] of Object.entries(next.assignments)) {
         if (target === id) delete next.assignments[book]
@@ -219,7 +222,7 @@ export function useCabinets(repository?: string | null) {
       if (!rename) continue
       const current = source.cabinets.find(cabinet => cabinet.id === id)
       if (!current || !next.cabinets.some(cabinet => cabinet.id === id)) throw new Error('远程书柜已删除，请恢复后重新检查。')
-      if (current.title !== rename.from && current.title !== rename.to && !rename.via?.includes(current.title)) throw new Error('远程书柜名称已更改，请恢复后重新检查。')
+      if (!options?.preferLocal && current.title !== rename.from && current.title !== rename.to && !rename.via?.includes(current.title)) throw new Error('远程书柜名称已更改，请恢复后重新检查。')
       next.cabinets = next.cabinets.map(cabinet => cabinet.id === id ? { ...cabinet, title: rename.to } : cabinet)
       submittedRenamed[id] = { ...rename, ...(rename.via ? { via: [...rename.via] } : {}) }
       changed = true
@@ -228,7 +231,7 @@ export function useCabinets(repository?: string | null) {
       const move = journal.value.moves[id]
       if (!move) continue
       const current = source.assignments[id] || 'general'
-      if (current !== move.from && current !== move.to && !move.via?.includes(current)) throw new Error('这本笔记的归属已在另一台设备上更改。请读取最新目录，再重新选择目标书柜。')
+      if (!options?.preferLocal && current !== move.from && current !== move.to && !move.via?.includes(current)) throw new Error('这本笔记的归属已在另一台设备上更改。请读取最新目录，再重新选择目标书柜。')
       if (!next.cabinets.some(c => c.id === move.to)) throw new Error('目标书柜已变更，请重新选择。')
       next.assignments[id] = move.to
       changed = true
@@ -251,7 +254,7 @@ export function useCabinets(repository?: string | null) {
     // Save the attempted intermediate before any request so reloads can retry.
     persist()
     inFlight = { moves: submitted, removed: submittedRemoved, renamed: submittedRenamed, created: submittedCreated }
-    return { catalog: next, sha: base.value.sha }
+    return { catalog: next, sha: submissionBase.sha }
   }
   function acknowledge(version: CatalogVersion) {
     if (!inFlight) throw new Error('没有正在进行的书柜同步。')

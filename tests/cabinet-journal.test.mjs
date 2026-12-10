@@ -198,3 +198,36 @@ test('renaming a newly created cabinet after an uncertain successful create clea
   assert.equal(desk.journal.value.created[id], undefined)
   assert.equal(desk.pending.value, 0)
 })
+
+test('sync rebases selected local cabinet edits onto the current remote catalog', () => {
+  memory(); const desk = useCabinets(); desk.restore(modern)
+  const local = desk.create('本机书柜')
+  desk.move('book1', local)
+  desk.rename('new', '本机名称')
+  const remote = { sha: 'c'.repeat(40), catalog: {
+    schemaVersion: 2,
+    cabinets: [{ id: 'general', title: '默认书柜' }, { id: 'new', title: '远端名称' }, { id: 'other', title: '远端新增' }],
+    assignments: { book1: 'other', remoteBook: 'other' }
+  } }
+  const change = desk.prepare(['book1'], ['new'], { remote, preferLocal: true })
+  assert.equal(change.sha, remote.sha)
+  assert.equal(change.catalog.cabinets.find(c => c.id === 'new').title, '本机名称')
+  assert.ok(change.catalog.cabinets.some(c => c.id === 'other'))
+  assert.equal(change.catalog.assignments.book1, local)
+  assert.equal(change.catalog.assignments.remoteBook, 'other')
+  // Preparing or failing a submission does not replace the local view.
+  assert.ok(!desk.cabinets.value.some(c => c.id === 'other'))
+  desk.fail()
+  assert.equal(desk.pending.value, 3)
+  const retry = desk.prepare(['book1'], ['new'], { remote, preferLocal: true })
+  desk.acknowledge({ catalog: retry.catalog, sha: 'd'.repeat(40) })
+  assert.equal(desk.pending.value, 0)
+  assert.ok(desk.cabinets.value.some(c => c.id === 'other'))
+})
+
+test('sync keeps a pending cabinet deletion when the remote catalog changed', () => {
+  memory(); const desk = useCabinets(); desk.restore(modern); desk.remove('new')
+  const remote = { sha: 'c'.repeat(40), catalog: { ...modern.catalog, assignments: { ...modern.catalog.assignments, remoteBook: 'new' } } }
+  assert.throws(() => desk.prepare([], ['new'], { remote, preferLocal: true }), /远程书柜内容已变化/)
+  assert.ok(desk.journal.value.removed.new)
+})

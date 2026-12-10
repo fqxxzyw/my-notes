@@ -1179,7 +1179,11 @@ export function createNotebookStore(repository?: string | null) {
     },
     async readIndexIdentity(bookId: string): Promise<{ current: string }> {
       checkId(bookId)
-      return readRemoteIdentity(`${ROOT}/${bookId}/index.md`)
+      // Identity requests use repository-relative paths, unlike request(),
+      // which is already rooted at docs. Resolve the branch before probing
+      // providers that may use master as their default branch.
+      if (provider !== 'github') await readBranchHead()
+      return readRemoteIdentity(`docs/${ROOT}/${bookId}/index.md`)
     },
     readCurrentFiles,
     readMirrorFileBytes,

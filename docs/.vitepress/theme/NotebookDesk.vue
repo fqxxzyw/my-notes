@@ -28,6 +28,7 @@ import { localImageReferences, readDroppedMarkdown, type DroppedMarkdownResult }
 import { pickDesktopImportFiles, pickDesktopImportFolder, pickDesktopMarkdownFiles, pickDesktopMarkdownFolder, resolveDesktopImportedImages } from './desktopImportImages'
 import { chapterDisplayInfo, compareImportedPaths, decodeEncodedChapterPath, readNotebookChapterGroups, sortChapters, validateChapterGroups, validateChapterOrder, writeNotebookChapterGroups, type ChapterGroupMeta } from './notebookChapterOrder'
 import { prepareLocalCollection, assertLocalMetadataWritable, restoreNotebookBase } from './localMetadataSafety'
+import { planLocalFirstRecovery } from './localFirstRecovery'
 import { compactStoredText, getStoredText, setStoredText } from './storageCodec'
 import { compactSyncedCopies, rehydrateSyncedCopies, type SyncedCopy } from './localCopies'
 import { newAttachmentPath, putAttachment, getAttachment, getAttachmentUrl, attachmentMime, MAX_ATTACHMENT_BYTES, type NoteAttachment } from './attachmentStore'
@@ -3852,9 +3853,9 @@ async function performBatch(keys: string[], bookIds: string[], cabinetIds: strin
   assertLocalMetadataWritable(localMetadataDamaged)
   transferIndicator.dismissCompletion()
   if (writing) throw new Error('正在同步，请稍候。')
-  let entries = batchItems.value.filter(item => keys.includes(item.key) || (isPageBookId(item.bookId) && bookIds.includes(item.bookId) && !item.chapter.sha))
+  const entries = batchItems.value.filter(item => keys.includes(item.key) || (isPageBookId(item.bookId) && bookIds.includes(item.bookId) && !item.chapter.sha))
   const newBooks = localBooks.value.filter(book => !isPageBookId(book.id) && !book.sha && (bookIds.includes(book.id) || entries.some(item => item.bookId === book.id)))
-  let changedBooks = descriptionBookIds.flatMap(id => {
+  const changedBooks = descriptionBookIds.flatMap(id => {
     const draft = bookDescriptionDrafts.value[id]
     if (!draft) return []
     const base = draft.base
@@ -3867,41 +3868,30 @@ async function performBatch(keys: string[], bookIds: string[], cabinetIds: strin
     }
     return [{ ...base, title: nextTitle, ...(nextIndexContent !== undefined ? { indexContent: nextIndexContent } : {}), description: draft.description, ...(draft.chapterOrder ? { chapterOrder: draft.chapterOrder } : {}), ...(draft.chapterGroups !== undefined ? { chapterGroups: draft.chapterGroups } : {}) }]
   })
-  // A notebook may have been deleted on the remote while local drafts remain.
-  // Never turn that into a destructive overwrite: skip that notebook's sync,
-  // keep every local byte, and tell the user instead of throwing a raw conflict.
-  const deletedRemoteBooks = new Map<string, string>()
-  try {
-    const candidateIds = new Set([...changedBooks.filter(book => !!book.sha).map(book => book.id), ...entries.map(item => item.bookId)])
-    for (const id of candidateIds) {
-      if (isPageBookId(id)) continue
-      const book = changedBooks.find(item => item.id === id) || books.value.find(item => item.id === id) || localBooks.value.find(item => item.id === id)
-      if (!book?.sha) continue
-      const identity = await store.readIndexIdentity(id)
-      if (!identity.current) deletedRemoteBooks.set(id, book.title || id)
-    }
-  } catch (e) { throw e }
-  if (deletedRemoteBooks.size) {
-    entries = entries.filter(item => !deletedRemoteBooks.has(item.bookId))
-    changedBooks = changedBooks.filter(book => !deletedRemoteBooks.has(book.id))
-  }
-  const deletedNotice = deletedRemoteBooks.size
-    ? `远端已删除笔记本：${[...deletedRemoteBooks.values()].join('、')}。本机版本和草稿均已保留，本次未向远端提交这些笔记；如需重新上传，请先将它们另存为新的本机笔记本。`
-    : ''
   writing = true
   for (const entry of entries) inFlightKeys.add(entry.key)
   let catalogPrepared = false
   let transfer: number | undefined
   try {
+    const candidateIds = new Set([...changedBooks.map(book => book.id), ...entries.filter(item => !isPageBookId(item.bookId)).map(item => item.bookId)])
+    const candidates = [...candidateIds].flatMap(id => {
+      if (newBooks.some(book => book.id === id)) return []
+      const book = changedBooks.find(item => item.id === id) || bookDescriptionDrafts.value[id]?.base || books.value.find(item => item.id === id) || localBooks.value.find(item => item.id === id)
+      if (!book) throw new Error('本机缺少笔记本信息，无法安全同步；请保留草稿。')
+      return [book]
+    })
+    const recovery = await planLocalFirstRecovery(candidates, entries.filter(item => !isPageBookId(item.bookId)).map(item => item.chapter), id => store.readIndexIdentity(id), paths => store.readCurrentFiles(paths))
+    const recoveredIds = new Set(recovery.books.map(book => book.id))
     if (additionalRepositoriesError.value) throw new Error(additionalRepositoriesError.value)
     if (additionalRepositories.value.length) await ensureSecondaryBootstrap()
     const scopedBookIds = [...new Set([...bookIds, ...entries.map(item => item.bookId)])]
-    const catalogChange = catalog.prepare(scopedBookIds, cabinetIds)
+    // Startup deliberately uses the local cache, so its catalog SHA may be
+    // stale. Rebase the selected local changes on the current remote catalog
+    // only when a sync is actually requested.
+    const remoteCatalog = catalog.pending.value ? await store.readCatalog(false) : undefined
+    const catalogChange = catalog.prepare(scopedBookIds, cabinetIds, remoteCatalog ? { remote: remoteCatalog, preferLocal: true } : undefined)
     catalogPrepared = !!catalogChange
-    if (!entries.length && !newBooks.length && !changedBooks.length && !catalogChange) {
-      if (deletedNotice) error.value = deletedNotice
-      return
-    }
+    if (!entries.length && !newBooks.length && !changedBooks.length && !catalogChange) return
     const bases = entries.map(item => {
       const prior = syncedCopies.value[item.key]
       if (prior && prior.snapshotVersion === snapshotVersion && prior.chapter.sha === item.chapter.sha) return prior.baseSha
@@ -3925,8 +3915,8 @@ async function performBatch(keys: string[], bookIds: string[], cabinetIds: strin
     }
     // Freeze the exact bytes before the primary write: an edit made while a
     // network request is in flight belongs to a subsequent synchronization.
-    const submittedBooks = [...newBooks, ...changedBooks].map(book => ({ ...book, ...(book.chapterOrder ? { chapterOrder: [...book.chapterOrder] } : {}), ...(book.chapterGroups ? { chapterGroups: book.chapterGroups.map(group => ({ ...group })) } : {}) }))
-    const submittedChapters = entries.filter(item => !isPageBookId(item.bookId)).map(item => ({ ...item.chapter }))
+    const submittedBooks = [...newBooks, ...changedBooks.filter(book => !recoveredIds.has(book.id)), ...recovery.books].map(book => ({ ...book, ...(book.chapterOrder ? { chapterOrder: [...book.chapterOrder] } : {}), ...(book.chapterGroups ? { chapterGroups: book.chapterGroups.map(group => ({ ...group })) } : {}) }))
+    const submittedChapters = recovery.chapters
     const submittedPages = entries.filter(item => isPageBookId(item.bookId)).map(item => ({ ...chapterAsPage(item.chapter) }))
     const submittedCatalog = catalogChange ? JSON.parse(JSON.stringify(catalogChange)) as typeof catalogChange : undefined
     const submittedImages = images.map(image => ({ ...image, bytes: image.bytes.slice() }))
@@ -3962,6 +3952,7 @@ async function performBatch(keys: string[], bookIds: string[], cabinetIds: strin
       const current = nextDescriptions[book.id]
       if (submitted && current && current.description === submitted.description && (current.title || current.base.title) === submitted.title && current.base.sha === submitted.sha && sameChapterOrder(current.chapterOrder ?? current.base.chapterOrder, submitted.chapterOrder) && sameChapterGroups(current.chapterGroups ?? current.base.chapterGroups, submitted.chapterGroups)) delete nextDescriptions[book.id]
       else if (submitted && current) nextDescriptions[book.id] = { base: book, description: current.description, ...(current.title ? { title: current.title } : {}), ...(current.chapterOrder ? { chapterOrder: current.chapterOrder } : {}), ...(current.chapterGroups ? { chapterGroups: current.chapterGroups } : {}) }
+      else if (recoveredIds.has(book.id) && current) nextDescriptions[book.id] = { ...current, base: book }
     }
     bookDescriptionDrafts.value = nextDescriptions
     books.value = books.value.map(book => nextDescriptions[book.id] ? { ...book, ...(nextDescriptions[book.id].title ? { title: nextDescriptions[book.id].title } : {}), description: nextDescriptions[book.id].description, ...(nextDescriptions[book.id].chapterOrder ? { chapterOrder: nextDescriptions[book.id].chapterOrder } : {}), ...(nextDescriptions[book.id].chapterGroups ? { chapterGroups: nextDescriptions[book.id].chapterGroups } : {}) } : book)
@@ -4003,7 +3994,7 @@ async function performBatch(keys: string[], bookIds: string[], cabinetIds: strin
         if (Object.values(additionalRepositoryPendingCounts.value).some(count => count > 0)) error.value = '主仓库已同步；部分其他仓库仍有待同步或冲突，请在同步设置中查看并重试。'
       } catch { error.value = '主仓库已同步，但其他仓库同步未完成；待同步记录已保留，请重试。' }
     }
-    if (deletedNotice) error.value = deletedNotice
+    if (recovery.books.length) notice.value = `已根据本机内容重新创建 ${recovery.books.length} 本远端缺失的笔记本，并同步所选内容。`
     transferIndicator.success(transfer)
   } catch (e) {
     if (transfer !== undefined) transferIndicator.fail(transfer)

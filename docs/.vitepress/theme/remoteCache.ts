@@ -3,6 +3,7 @@ import type { Chapter, Notebook, Page } from './notebookStore'
 import { namespaceKey, normalizeRepository } from './repository'
 import { readNotebookChapterGroups, readNotebookChapterOrder, validateChapterGroups, validateChapterOrder } from './notebookChapterOrder'
 import { cleanMarkdownTitle } from './notebookTitle'
+import { getStoredText, setStoredText } from './storageCodec'
 
 /** A complete GitHub revision, separate from unsynchronized local drafts. */
 export type RemoteSnapshot = {
@@ -117,7 +118,7 @@ function cleanSnapshot(value: unknown): RemoteSnapshot {
 /** Returns null for an absent, incomplete or unreadable cache; never alters drafts or a damaged cache. */
 export function readRemoteCache(repository?: string | null, storage?: StoragePort): RemoteSnapshot | null {
   try {
-    const raw = getStorage(storage).getItem(namespaceKey(CACHE_KEY, repository))
+    const raw = getStoredText(getStorage(storage), namespaceKey(CACHE_KEY, repository))
     if (!raw) return null
     const data: unknown = JSON.parse(raw)
     if (!data || typeof data !== 'object' || Array.isArray(data)) return null
@@ -131,7 +132,7 @@ export function readRemoteCache(repository?: string | null, storage?: StoragePor
 export function writeRemoteCache(snapshot: RemoteSnapshot, repository?: string | null, storage?: StoragePort): void {
   const clean = cleanSnapshot(snapshot)
   const serialized = JSON.stringify({ version: 1, snapshot: clean })
-  getStorage(storage).setItem(namespaceKey(CACHE_KEY, repository), serialized)
+  setStoredText(getStorage(storage), namespaceKey(CACHE_KEY, repository), serialized)
 }
 
 /** Invalidate a prior revision after a remote deletion so it cannot revive deleted notes. */

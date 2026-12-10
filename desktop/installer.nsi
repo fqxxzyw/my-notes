@@ -32,7 +32,7 @@ Section "安装"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\${SHORTCUT_NAME}.lnk" "$INSTDIR\PaperNotes.exe"
   WriteRegStr HKCU "${PRODUCT_KEY}" "DisplayName" "纸间"
-  WriteRegStr HKCU "${PRODUCT_KEY}" "DisplayVersion" "1.0.9"
+  WriteRegStr HKCU "${PRODUCT_KEY}" "DisplayVersion" "1.0.10"
   WriteRegStr HKCU "${PRODUCT_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${PRODUCT_KEY}" "DisplayIcon" "$INSTDIR\PaperNotes.exe"
   WriteRegStr HKCU "${PRODUCT_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'

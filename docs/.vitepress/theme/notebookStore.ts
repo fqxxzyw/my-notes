@@ -1177,6 +1177,10 @@ export function createNotebookStore(repository?: string | null) {
     async readHead(): Promise<string> {
       return readBranchHead()
     },
+    async readIndexIdentity(bookId: string): Promise<{ current: string }> {
+      checkId(bookId)
+      return readRemoteIdentity(`${ROOT}/${bookId}/index.md`)
+    },
     readCurrentFiles,
     readMirrorFileBytes,
     commitMirrorFiles,

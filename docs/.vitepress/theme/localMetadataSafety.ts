@@ -1,4 +1,5 @@
 import { validateChapterGroups, validateChapterOrder } from './notebookChapterOrder'
+import { getStoredText } from './storageCodec'
 
 /** Keep loading other local data, but prevent writes if any metadata cannot be read. */
 export function restoreBookMetadataDrafts(input: unknown): { drafts: Record<string, any>; damaged: boolean } {
@@ -21,7 +22,7 @@ export function prepareLocalCollection<T>(storage: Pick<Storage, 'getItem'>, key
   saved: Record<string, any>; metadata: ReturnType<typeof restoreBookMetadataDrafts>; added: T | null; damaged: boolean
 } {
   const inspect = () => {
-    const raw = storage.getItem(key)
+    const raw = getStoredText(storage, key)
     let saved: Record<string, any>
     try {
       const parsed = raw === null ? {} : JSON.parse(raw)

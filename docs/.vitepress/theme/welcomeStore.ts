@@ -1,4 +1,5 @@
 import { namespaceKey } from './repository'
+import { getStoredText, setStoredText } from './storageCodec'
 import type { Chapter, Notebook } from './notebookStore'
 
 type LocalCollection = {
@@ -22,7 +23,7 @@ export function addWelcomeNotebook(
 ): { book: Notebook; chapters: Chapter[] } | null {
   if (repository && !explicit) return null
   const key = namespaceKey('paper-notes-local-collection', repository)
-  const raw = storage.getItem(key)
+  const raw = getStoredText(storage, key)
   let saved: LocalCollection = {}
   if (raw !== null) {
     const parsed: unknown = JSON.parse(raw)
@@ -47,6 +48,6 @@ export function addWelcomeNotebook(
     })
   if (!guideChapters.length || new Set(guideChapters.map(chapter => chapter.id)).size !== guideChapters.length) throw new Error('使用说明模板不完整。')
   const next: LocalCollection = { ...saved, books: [...books, book], chapters: [...chapters, ...guideChapters], welcomeInitialized: true, welcomeBookId: id }
-  storage.setItem(key, JSON.stringify(next))
+  setStoredText(storage, key, JSON.stringify(next))
   return { book, chapters: guideChapters }
 }

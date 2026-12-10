@@ -28,6 +28,8 @@ import { localImageReferences, readDroppedMarkdown, type DroppedMarkdownResult }
 import { pickDesktopImportFiles, pickDesktopImportFolder, pickDesktopMarkdownFiles, pickDesktopMarkdownFolder, resolveDesktopImportedImages } from './desktopImportImages'
 import { chapterDisplayInfo, compareImportedPaths, decodeEncodedChapterPath, readNotebookChapterGroups, sortChapters, validateChapterGroups, validateChapterOrder, writeNotebookChapterGroups, type ChapterGroupMeta } from './notebookChapterOrder'
 import { prepareLocalCollection, assertLocalMetadataWritable, restoreNotebookBase } from './localMetadataSafety'
+import { compactStoredText, getStoredText, setStoredText } from './storageCodec'
+import { compactSyncedCopies, rehydrateSyncedCopies, type SyncedCopy } from './localCopies'
 import { newAttachmentPath, putAttachment, getAttachment, getAttachmentUrl, attachmentMime, MAX_ATTACHMENT_BYTES, type NoteAttachment } from './attachmentStore'
 import { attachmentReferences, workspaceAttachmentPaths, workspaceEntriesMatch } from './attachmentReferences'
 import { applyImageUrls } from './imageUrls'
@@ -1321,7 +1323,6 @@ const pageAsBook = (page: Page): ShelfBook => ({ id: pageBookId(page.id), title:
 const pageAsChapter = (page: Page): Chapter => ({ bookId: pageBookId(page.id), id: page.id, title: page.title, content: page.content, sha: page.sha, ...(page.ext ? { ext: page.ext } : {}), ...(page.filePath ? { filePath: page.filePath } : {}), ...(page.fileName ? { fileName: page.fileName } : {}), ...(page.fileSize !== undefined ? { fileSize: page.fileSize } : {}) })
 const chapterAsPage = (chapter: Chapter): Page => ({ id: pageId(chapter.bookId), title: chapter.title, content: chapter.content, sha: chapter.sha, ...(chapter.ext ? { ext: chapter.ext } : {}), ...(chapter.filePath ? { filePath: chapter.filePath } : {}), ...(chapter.fileName ? { fileName: chapter.fileName } : {}), ...(chapter.fileSize !== undefined ? { fileSize: chapter.fileSize } : {}) })
 const loadedBookIds = ref<string[]>([])
-type SyncedCopy = { chapter: Chapter; baseSha: string | null; snapshotVersion: string }
 const syncedCopies = ref<Record<string, SyncedCopy>>({})
 const snapshotFiles = import.meta.glob('./builtin/*.md', { eager: true, query: '?raw', import: 'default' }) as Record<string, string>
 let snapshotVersion = ''
@@ -1684,7 +1685,7 @@ function workspaceEntries(kind: 'legacy' | 'local'): Array<[string, string]> {
     const key = localStorage.key(i)
     if (key?.startsWith(prefix)) keys.push(key)
   }
-  return keys.flatMap(key => { const value = localStorage.getItem(key); return value === null ? [] : [[key, value] as [string, string]] })
+  return keys.flatMap(key => { const value = getStoredText(localStorage, key); return value === null ? [] : [[key, value] as [string, string]] })
 }
 function workspaceHasContent(kind: 'legacy' | 'local'): boolean {
   return workspaceEntries(kind).some(([key, value]) => hasUserData(key, value))
@@ -1716,11 +1717,11 @@ function importWorkspace(kind: 'legacy' | 'local', target: string, source = work
     if (key.startsWith(oldPrefix)) return [newPrefix + key.slice(oldPrefix.length), value]
     return [namespaceKey(key.includes('cabinets:v1') ? 'paper-notes:cabinets:v1' : 'paper-notes-local-collection', target), value]
   })
-  const previous = new Map(mapped.map(([key]) => [key, localStorage.getItem(key)]))
+  const previous = new Map(mapped.map(([key]) => [key, getStoredText(localStorage, key)]))
   if (mapped.some(([key]) => { const old = previous.get(key); return old != null && hasUserData(key, old) })) throw new Error('目标仓库已有本机数据，请先处理现有数据，避免覆盖。')
   const written: string[] = []
-  try { for (const [key, value] of mapped) { localStorage.setItem(key, value); written.push(key) } }
-  catch (e) { for (const key of written) { const old = previous.get(key); if (old == null) localStorage.removeItem(key); else localStorage.setItem(key, old) } throw e }
+  try { for (const [key, value] of mapped) { setStoredText(localStorage, key, value); written.push(key) } }
+  catch (e) { for (const key of written) { const old = previous.get(key); if (old == null) localStorage.removeItem(key); else setStoredText(localStorage, key, old) } throw e }
 }
 async function importOlderWorkspace() {
   if (!initialRepository) { error.value = '请先连接自己的 GitHub 仓库，再选择是否导入旧版本地数据。'; return }
@@ -1802,7 +1803,7 @@ function maximizeWindow(event: MouseEvent) {
 }
 function persistLocal() {
   assertLocalMetadataWritable(localMetadataDamaged)
-  try { localStorage.setItem(localKey, JSON.stringify({ books: localBooks.value, bookDescriptionDrafts: bookDescriptionDrafts.value, chapters: localChapters.value, synced: syncedCopies.value, bookVersions: bookVersions.value, welcomeInitialized: welcomeInitialized.value, welcomeBookId: welcomeBookId.value })) }
+  try { setStoredText(localStorage, localKey, JSON.stringify({ books: localBooks.value, bookDescriptionDrafts: bookDescriptionDrafts.value, chapters: localChapters.value, synced: compactSyncedCopies(syncedCopies.value, localChapters.value), bookVersions: bookVersions.value, welcomeInitialized: welcomeInitialized.value, welcomeBookId: welcomeBookId.value })) }
   catch { throw new Error('浏览器无法保存本地内容，请复制正文或释放存储空间后重试。') }
 }
 const chapterKey = (chapter: Pick<Chapter, 'bookId' | 'id'>) => `${chapter.bookId}/${chapter.id}`
@@ -1879,7 +1880,7 @@ async function getChapters(book: Notebook): Promise<Chapter[]> {
     const copy = syncedCopies.value[chapterKey(chapter)]
     return normalizeChapterTitle(useSnapshot && copy?.snapshotVersion === snapshotVersion && copy.baseSha === chapter.sha ? copy.chapter : chapter)
   })
-  const extras = [ ...localChapters.value.filter(chapter => !chapter.sha), ...Object.values(drafts.value).map(draft => draft.base), ...(useSnapshot ? Object.values(syncedCopies.value).filter(copy => copy.snapshotVersion === snapshotVersion && copy.baseSha === null).map(copy => copy.chapter) : []) ]
+  const extras = [ ...localChapters.value.filter(chapter => !chapter.sha || useSnapshot), ...Object.values(drafts.value).map(draft => draft.base), ...(useSnapshot ? Object.values(syncedCopies.value).filter(copy => copy.snapshotVersion === snapshotVersion && copy.baseSha === null).map(copy => copy.chapter) : []) ]
   for (const chapter of extras) {
     if (chapter.bookId === book.id && !merged.some(item => item.id === chapter.id)) merged.push(normalizeChapterTitle(chapter))
   }
@@ -2098,7 +2099,7 @@ async function repairCurrentImages(reading: Promise<DroppedMarkdownResult>, sele
     if (selectedChapter.value !== chapter || content.value !== original) throw new Error('图片读取期间笔记已变化，未修改正文；请重新操作。')
     // Persist the new draft before replacing visible content. Existing remote
     // base and any unsynchronized edits stay intact if local storage fails.
-    try { localStorage.setItem(draftKey(chapter), JSON.stringify({ content: repaired, base: chapter })) }
+    try { setStoredText(localStorage, draftKey(chapter), JSON.stringify({ content: repaired, base: chapter })) }
     catch { throw new Error('无法保存补齐后的本机草稿；原正文未改变，请检查存储空间。') }
     drafts.value = { ...drafts.value, [chapterKey(chapter)]: { content: repaired, base: chapter } }
     suspendDraft = true
@@ -2511,7 +2512,7 @@ watch([filteredBooks, activeCabinet, selectedBook, localChapters, drafts, synced
     if (list) list.push(chapter.id)
     else extrasByBook.set(chapter.bookId, [chapter.id])
   }
-  for (const chapter of localChapters.value) if (!chapter.sha) pushExtra(chapter)
+  for (const chapter of localChapters.value) if (!chapter.sha || snapshot.value) pushExtra(chapter)
   for (const draft of Object.values(drafts.value)) pushExtra(draft.base)
   if (snapshot.value) {
     for (const copy of Object.values(syncedCopies.value)) {
@@ -2666,7 +2667,7 @@ function saveDraft(): boolean {
       const next = { ...drafts.value }; delete next[key]; drafts.value = next
     } else {
       const draft = { content: content.value, base: chapter }
-      localStorage.setItem(draftKey(chapter), JSON.stringify(draft))
+      setStoredText(localStorage, draftKey(chapter), JSON.stringify(draft))
       drafts.value = { ...drafts.value, [key]: draft }
     }
     return true
@@ -2921,7 +2922,7 @@ function saveItemRename() {
       // For synced Markdown files, store the renamed H1 heading as a local draft ready to sync.
       const baseWithTitle: Chapter = { ...chapter, title: nextTitle }
       const draft = { content: updatedContent, base: baseWithTitle }
-      localStorage.setItem(draftKey(chapter), JSON.stringify(draft))
+      setStoredText(localStorage, draftKey(chapter), JSON.stringify(draft))
       drafts.value = { ...drafts.value, [key]: draft }
     } else {
       // For synced .txt or read-only files, update the local record & display title without altering binary bytes.
@@ -3404,7 +3405,7 @@ function openChapter(chapter: Chapter) {
   content.value = chapter.content
   if (isEditableExt(chapter.ext)) {
     try {
-      const raw = localStorage.getItem(draftKey(chapter))
+      const raw = getStoredText(localStorage, draftKey(chapter))
       if (raw) {
         const saved = JSON.parse(raw)
         if (typeof saved.content === 'string' && saved.base?.id === chapter.id && saved.base?.bookId === chapter.bookId && typeof saved.base?.sha === 'string') {
@@ -3851,9 +3852,9 @@ async function performBatch(keys: string[], bookIds: string[], cabinetIds: strin
   assertLocalMetadataWritable(localMetadataDamaged)
   transferIndicator.dismissCompletion()
   if (writing) throw new Error('正在同步，请稍候。')
-  const entries = batchItems.value.filter(item => keys.includes(item.key) || (isPageBookId(item.bookId) && bookIds.includes(item.bookId) && !item.chapter.sha))
+  let entries = batchItems.value.filter(item => keys.includes(item.key) || (isPageBookId(item.bookId) && bookIds.includes(item.bookId) && !item.chapter.sha))
   const newBooks = localBooks.value.filter(book => !isPageBookId(book.id) && !book.sha && (bookIds.includes(book.id) || entries.some(item => item.bookId === book.id)))
-  const changedBooks = descriptionBookIds.flatMap(id => {
+  let changedBooks = descriptionBookIds.flatMap(id => {
     const draft = bookDescriptionDrafts.value[id]
     if (!draft) return []
     const base = draft.base
@@ -3866,6 +3867,27 @@ async function performBatch(keys: string[], bookIds: string[], cabinetIds: strin
     }
     return [{ ...base, title: nextTitle, ...(nextIndexContent !== undefined ? { indexContent: nextIndexContent } : {}), description: draft.description, ...(draft.chapterOrder ? { chapterOrder: draft.chapterOrder } : {}), ...(draft.chapterGroups !== undefined ? { chapterGroups: draft.chapterGroups } : {}) }]
   })
+  // A notebook may have been deleted on the remote while local drafts remain.
+  // Never turn that into a destructive overwrite: skip that notebook's sync,
+  // keep every local byte, and tell the user instead of throwing a raw conflict.
+  const deletedRemoteBooks = new Map<string, string>()
+  try {
+    const candidateIds = new Set([...changedBooks.filter(book => !!book.sha).map(book => book.id), ...entries.map(item => item.bookId)])
+    for (const id of candidateIds) {
+      if (isPageBookId(id)) continue
+      const book = changedBooks.find(item => item.id === id) || books.value.find(item => item.id === id) || localBooks.value.find(item => item.id === id)
+      if (!book?.sha) continue
+      const identity = await store.readIndexIdentity(id)
+      if (!identity.current) deletedRemoteBooks.set(id, book.title || id)
+    }
+  } catch (e) { throw e }
+  if (deletedRemoteBooks.size) {
+    entries = entries.filter(item => !deletedRemoteBooks.has(item.bookId))
+    changedBooks = changedBooks.filter(book => !deletedRemoteBooks.has(book.id))
+  }
+  const deletedNotice = deletedRemoteBooks.size
+    ? `远端已删除笔记本：${[...deletedRemoteBooks.values()].join('、')}。本机版本和草稿均已保留，本次未向远端提交这些笔记；如需重新上传，请先将它们另存为新的本机笔记本。`
+    : ''
   writing = true
   for (const entry of entries) inFlightKeys.add(entry.key)
   let catalogPrepared = false
@@ -3876,7 +3898,10 @@ async function performBatch(keys: string[], bookIds: string[], cabinetIds: strin
     const scopedBookIds = [...new Set([...bookIds, ...entries.map(item => item.bookId)])]
     const catalogChange = catalog.prepare(scopedBookIds, cabinetIds)
     catalogPrepared = !!catalogChange
-    if (!entries.length && !newBooks.length && !changedBooks.length && !catalogChange) return
+    if (!entries.length && !newBooks.length && !changedBooks.length && !catalogChange) {
+      if (deletedNotice) error.value = deletedNotice
+      return
+    }
     const bases = entries.map(item => {
       const prior = syncedCopies.value[item.key]
       if (prior && prior.snapshotVersion === snapshotVersion && prior.chapter.sha === item.chapter.sha) return prior.baseSha
@@ -3963,7 +3988,7 @@ async function performBatch(keys: string[], bookIds: string[], cabinetIds: strin
       try {
         if (current && current.content !== entry.chapter.content) {
           const draft = { base: resultChapter, content: current.content }
-          localStorage.setItem(draftKey(resultChapter), JSON.stringify(draft))
+          setStoredText(localStorage, draftKey(resultChapter), JSON.stringify(draft))
           drafts.value = { ...drafts.value, [key]: draft }
         } else {
           localStorage.removeItem(draftKey(resultChapter))
@@ -3978,6 +4003,7 @@ async function performBatch(keys: string[], bookIds: string[], cabinetIds: strin
         if (Object.values(additionalRepositoryPendingCounts.value).some(count => count > 0)) error.value = '主仓库已同步；部分其他仓库仍有待同步或冲突，请在同步设置中查看并重试。'
       } catch { error.value = '主仓库已同步，但其他仓库同步未完成；待同步记录已保留，请重试。' }
     }
+    if (deletedNotice) error.value = deletedNotice
     transferIndicator.success(transfer)
   } catch (e) {
     if (transfer !== undefined) transferIndicator.fail(transfer)
@@ -4121,10 +4147,10 @@ function removeLocalRecords(bookIds: string[], chapterKeys: string[], draftOnlyK
   }
   const before = {
     books: localBooks.value, descriptions: bookDescriptionDrafts.value, chapters: localChapters.value, copies: syncedCopies.value,
-    versions: bookVersions.value, drafts: drafts.value, storage: localStorage.getItem(localKey),
+    versions: bookVersions.value, drafts: drafts.value, storage: getStoredText(localStorage, localKey),
     draftStorage: Object.fromEntries([...discardedDrafts].map(key => {
       const draft = drafts.value[key]
-      return [key, draft ? localStorage.getItem(draftKey(draft.base)) : null]
+      return [key, draft ? getStoredText(localStorage, draftKey(draft.base)) : null]
     })) as Record<string, string | null>
   }
   try {
@@ -4144,10 +4170,10 @@ function removeLocalRecords(bookIds: string[], chapterKeys: string[], draftOnlyK
     localBooks.value = before.books; bookDescriptionDrafts.value = before.descriptions; localChapters.value = before.chapters
     syncedCopies.value = before.copies; bookVersions.value = before.versions; drafts.value = before.drafts
     try {
-      if (before.storage === null) localStorage.removeItem(localKey); else localStorage.setItem(localKey, before.storage)
+      if (before.storage === null) localStorage.removeItem(localKey); else setStoredText(localStorage, localKey, before.storage)
       for (const [key, value] of Object.entries(before.draftStorage)) {
         const draft = before.drafts[key]
-        if (draft) { if (value === null) localStorage.removeItem(draftKey(draft.base)); else localStorage.setItem(draftKey(draft.base), value) }
+        if (draft) { if (value === null) localStorage.removeItem(draftKey(draft.base)); else setStoredText(localStorage, draftKey(draft.base), value) }
       }
     } catch { /* report the original storage failure */ }
     throw e
@@ -4455,7 +4481,15 @@ onMounted(() => {
     bookDescriptionDrafts.value = metadata.drafts
     if (prepared.damaged) restoreError = '本地笔记本信息损坏，已保留原始数据并暂停写入笔记目录和同步；请先备份本地数据，再检查或恢复。'
     if (Array.isArray(saved.chapters)) localChapters.value = saved.chapters.map(normalizeChapterTitle)
-    if (saved.synced && typeof saved.synced === 'object' && !Array.isArray(saved.synced)) syncedCopies.value = saved.synced
+    let needsLocalCompaction = false
+    if (saved.synced && typeof saved.synced === 'object' && !Array.isArray(saved.synced)) {
+      const localByKey = new Map(localChapters.value.map(chapter => [chapterKey(chapter), chapter]))
+      needsLocalCompaction = Object.entries(saved.synced).some(([key, copy]: [string, any]) => {
+        const local = localByKey.get(key)
+        return !!local && local.sha === copy?.chapter?.sha && local.content === copy?.chapter?.content && !!copy.chapter.content
+      })
+      syncedCopies.value = rehydrateSyncedCopies(saved.synced, localChapters.value)
+    }
     if (saved.bookVersions && typeof saved.bookVersions === 'object' && !Array.isArray(saved.bookVersions)) bookVersions.value = saved.bookVersions
     welcomeInitialized.value = saved.welcomeInitialized === true
     welcomeBookId.value = typeof saved.welcomeBookId === 'string' ? saved.welcomeBookId : ''
@@ -4465,11 +4499,22 @@ onMounted(() => {
       const key = localStorage.key(i)
       if (!key?.startsWith(draftPrefix)) continue
       try {
-        const draft = JSON.parse(localStorage.getItem(key) || 'null')
+        const draft = JSON.parse(getStoredText(localStorage, key) || 'null')
         if (typeof draft?.content === 'string' && typeof draft?.base?.bookId === 'string' && typeof draft?.base?.id === 'string' && typeof draft?.base?.sha === 'string') found[chapterKey(draft.base)] = draft
+        try { compactStoredText(localStorage, key) } catch { /* keep the readable draft */ }
       } catch { /* skip a malformed draft without discarding others */ }
     }
     drafts.value = found
+    // Shrink the existing plain workspace key once at startup. Otherwise the
+    // first edit can fail after the local collection has filled localStorage.
+    try { compactStoredText(localStorage, localKey) }
+    catch { restoreError = '本机笔记已读取，但无法压缩存储；请先导出备份并释放磁盘空间。' }
+    if (needsLocalCompaction && !prepared.damaged) {
+      // Older builds stored a second full copy of every synced chapter. Rewrite
+      // once with shared-body references so the workspace fits in localStorage.
+      try { persistLocal() }
+      catch { restoreError = '本机笔记已读取，但无法整理重复的同步副本；请先导出备份并释放空间。' }
+    }
   } catch { localMetadataDamaged = true; restoreError = '无法读取本地笔记本，已暂停写入笔记目录和同步以保护原始数据；请备份后检查浏览器存储。' }
   void (async () => {
     await identifySnapshot()
@@ -4542,7 +4587,7 @@ watch([query, books, localChapters, content, syncedCopies, drafts], async ([valu
   try {
     const all = await Promise.all(books.value.map(book => getChapters(book)))
     if (runId === searchRun) searchIndex.value = all.flat().map(chapter => {
-      try { const draft = JSON.parse(localStorage.getItem(draftKey(chapter)) || 'null'); return typeof draft?.content === 'string' ? { ...chapter, content: draft.content } : chapter } catch { return chapter }
+      try { const draft = JSON.parse(getStoredText(localStorage, draftKey(chapter)) || 'null'); return typeof draft?.content === 'string' ? { ...chapter, content: draft.content } : chapter } catch { return chapter }
     })
   } catch (e) { if (runId === searchRun) error.value = `搜索暂不可用：${message(e)}` }
   finally { if (runId === searchRun) searching.value = false }
